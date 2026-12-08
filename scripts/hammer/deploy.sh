@@ -93,7 +93,7 @@ fi
 set -a && source "$DEST/.env" && set +a
 LAUNCH_DIR="$HOME/Library/LaunchAgents"
 mkdir -p "$LAUNCH_DIR" "$DEST/logs"
-for label in com.mydevtodos.control-plane com.mydevtodos.runner; do
+for label in com.mydevtodos.control-plane com.mydevtodos.runner com.mydevtodos.funnel; do
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 done
 write_plist() {
@@ -126,6 +126,29 @@ PLIST
 }
 write_plist com.mydevtodos.control-plane "node $DEST/packages/control-plane/dist/server.js"
 write_plist com.mydevtodos.runner "node $DEST/packages/runner/dist/runner.js"
+FUNNEL_PLIST="$LAUNCH_DIR/com.mydevtodos.funnel.plist"
+cat >"$FUNNEL_PLIST" <<FUNPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.mydevtodos.funnel</string>
+  <key>WorkingDirectory</key><string>$DEST</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-lc</string>
+    <string>sleep 10; export NVM_DIR="$HOME/.nvm"; set -a; source "$DEST/.env"; set +a; exec "$DEST/scripts/hammer/tailscale-funnel.sh"</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$DEST/logs/com.mydevtodos.funnel.log</string>
+  <key>StandardErrorPath</key><string>$DEST/logs/com.mydevtodos.funnel.err.log</string>
+</dict>
+</plist>
+FUNPLIST
+launchctl bootstrap "gui/$(id -u)" "$FUNNEL_PLIST"
+launchctl enable "gui/$(id -u)/com.mydevtodos.funnel"
+launchctl kickstart "gui/$(id -u)/com.mydevtodos.funnel" 2>/dev/null || true
 sleep 3
 CP_PORT="${PORT:-9080}"
 RN_PORT="${RUNNER_PORT:-9081}"
@@ -134,6 +157,6 @@ echo ""
 curl -fsS "http://127.0.0.1:${RN_PORT}/health"
 echo ""
 PUBLIC="${MDT_PUBLIC_URL:-https://hammer.tailf3701e.ts.net}"
-echo "UI (Tailscale Funnel): ${PUBLIC}/  — run ./scripts/hammer/tailscale-funnel.sh on Hammer if not up"
+echo "UI (Tailscale Funnel): ${PUBLIC}/  (LaunchAgent com.mydevtodos.funnel)"
 echo "LAN: http://192.168.50.3:${CP_PORT}"
 REMOTE

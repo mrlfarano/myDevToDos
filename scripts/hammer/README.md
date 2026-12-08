@@ -5,12 +5,14 @@ SSH: `la@192.168.50.3` (macOS arm64, nvm Node 24).
 
 ## Tailscale Funnel (required for GitHub App)
 
-GitHub App manifest callbacks must be reachable on the public internet (HTTPS). On Hammer:
+GitHub App manifest callbacks must be reachable on the public internet (HTTPS). **`./scripts/hammer/deploy.sh`** installs LaunchAgent **`com.mydevtodos.funnel`**, which runs [`tailscale-funnel.sh`](tailscale-funnel.sh) after login (waits for control-plane health, then `tailscale funnel --bg`).
+
+Manual:
 
 ```bash
 cd ~/dev/work-midnalabs/myDevToDos
-source .env
 ./scripts/hammer/tailscale-funnel.sh
+tail -f logs/com.mydevtodos.funnel.log
 ```
 
 Set in `.env`: `MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net` (added on first deploy).
@@ -77,3 +79,4 @@ tail -f ~/dev/work-midnalabs/myDevToDos/logs/com.mydevtodos.control-plane.log
 - `.env` is not rsynced; `MDT_RUNNER_SETUP_TOKEN` is generated once on first deploy.
 - Do not commit Hammer’s `.env`.
 - Funnel exposes the control plane to the internet; keep PH1 stub/real runs scoped to dogfood repo and maintainer-only labels.
+
