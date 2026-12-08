@@ -55,11 +55,17 @@ export function getPullRequest(storage: Storage, workItemId: string): PullReques
   };
 }
 
+/** GitHub Actions matrix jobs appear as "verify (22)" — normalize before matching. */
+export function isRequiredCiCheckName(name: string): boolean {
+  const base = name.replace(/\s+\(\d+\)$/, "");
+  return base === "ci" || base === "verify";
+}
+
 /** CI counts only when the named check succeeded from GitHub Actions. */
 export function evaluateCiChecks(
   checks: { name: string; conclusion: string | null; app?: { slug?: string } | null }[],
 ): "success" | "pending" | "failure" {
-  const ci = checks.filter((check) => check.name === "ci" || check.name === "verify");
+  const ci = checks.filter((check) => isRequiredCiCheckName(check.name));
   if (ci.length === 0) return "pending";
   const actionable = ci.filter(
     (check) => check.conclusion !== "skipped" && check.conclusion !== "neutral",

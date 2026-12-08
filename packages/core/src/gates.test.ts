@@ -178,13 +178,13 @@ describe("ci producer check", () => {
 
   it("requires every matrix verify job to succeed", () => {
     const bothOk = [
-      { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
-      { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
+      { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+      { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
     ];
     expect(evaluateCiChecks(bothOk)).toBe("success");
     const onePending = [
-      { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
-      { name: "verify", conclusion: null, app: { slug: "github-actions" } },
+      { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+      { name: "verify (24)", conclusion: null, app: { slug: "github-actions" } },
     ];
     expect(evaluateCiChecks(onePending)).toBe("pending");
   });
