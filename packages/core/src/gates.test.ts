@@ -2,7 +2,12 @@ import { type PipelineV0, parsePipelineYaml } from "@mydevtodos/pipeline";
 import { openStorage } from "@mydevtodos/storage";
 import { describe, expect, it } from "vitest";
 import { canLeaveVerify, recordCiStatus, recordVerdict } from "./gates.js";
-import { evaluateCiChecks, getCiChecksForHead, refreshCiCacheFromChecks } from "./github.js";
+import {
+  evaluateCiChecks,
+  getCiChecksForHead,
+  isRequiredCiCheckName,
+  refreshCiCacheFromChecks,
+} from "./github.js";
 import { type IssueSnapshot, ingestIssueSnapshot } from "./store.js";
 
 const PIPELINE: PipelineV0 = (() => {
@@ -124,6 +129,14 @@ describe("verify gate", () => {
     });
     expect(result.action).toBe("review_entered");
     storage.db.close();
+  });
+});
+
+describe("isRequiredCiCheckName", () => {
+  it("matches bare and matrix GitHub Actions job names", () => {
+    expect(isRequiredCiCheckName("verify")).toBe(true);
+    expect(isRequiredCiCheckName("verify (22)")).toBe(true);
+    expect(isRequiredCiCheckName("deploy")).toBe(false);
   });
 });
 
