@@ -22,6 +22,16 @@ export MDT_DEPLOY_BRANCH=ph1/gate-experiment
 
 8080/8081 on Hammer are used by other services; do not switch back without freeing those ports.
 
+## Gate smoke (T1.15/T1.16)
+
+With control plane up on Hammer:
+
+```bash
+./scripts/hammer/ph1-gate-api-smoke.sh
+```
+
+Exercises `gate_blocked` → synthetic PR + CI + reviewer verdict → `review_entered` over HTTP (no Claude).
+
 ## Operations
 
 ```bash

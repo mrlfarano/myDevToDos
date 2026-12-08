@@ -12,6 +12,7 @@ Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Comma
 | T1.8 acc #3 logs | `npm test -w @mydevtodos/control-plane` (`persists redacted tokens…`) | `ghs_*` stripped on `finishRun` |
 | Segment cost | `npm test -w @mydevtodos/core` (`runs.test.ts`) | Delta charging |
 | T1.15/T1.16 gate | `npm run smoke:gate` | `gate-flow-smoke: ok` |
+| T1.15/T1.16 live API | `./scripts/hammer/ph1-gate-api-smoke.sh` (Hammer control plane) | `ph1-gate-api-smoke: ok` (blocked → evidence → review_entered) |
 | T1.15 API paths | `npm test -w @mydevtodos/control-plane` | `allows review after CI and reviewer verdict via API` |
 | T1.16 correlated errors | `correlated-errors.test.ts` | Slice passes until T1.12 corpus |
 | T0.6 content | [`docs/threat-model.md`](threat-model.md) | T0.6 threat rows + D-11 link |
