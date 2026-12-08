@@ -83,6 +83,7 @@ MDT_RUNNER_NAME=hammer-runner
 MDT_RUNNER_ROLE=implementer
 MDT_REPO_ROOT=$DEST
 MDT_RUNNER_STUB=1
+MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net
 GITHUB_OWNER=mrlfarano
 GITHUB_REPO=myDevToDos
 ENV
@@ -132,5 +133,7 @@ curl -fsS "http://127.0.0.1:${CP_PORT}/health"
 echo ""
 curl -fsS "http://127.0.0.1:${RN_PORT}/health"
 echo ""
-echo "UI: http://192.168.50.3:${CP_PORT}"
+PUBLIC="${MDT_PUBLIC_URL:-https://hammer.tailf3701e.ts.net}"
+echo "UI (Tailscale Funnel): ${PUBLIC}/  — run ./scripts/hammer/tailscale-funnel.sh on Hammer if not up"
+echo "LAN: http://192.168.50.3:${CP_PORT}"
 REMOTE
