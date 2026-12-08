@@ -74,6 +74,16 @@ tail -f ~/dev/work-midnalabs/myDevToDos/logs/com.mydevtodos.control-plane.log
 4. Restart LaunchAgents; ensure Funnel is running.
 5. Open **https://hammer.tailf3701e.ts.net** and follow the [live dry run checklist](../../docs/PH1-gate-experiment-checklist.md#suggested-live-dry-run).
 
+## SSH deploy access
+
+Deploy scripts use `ssh la@192.168.50.3` (or `MDT_DEPLOY_HOST`). If you see **Permission denied (publickey)**, add the deploy machine’s public key to `~/.ssh/authorized_keys` on Hammer for user `la`, then retry `./scripts/hammer/deploy.sh`.
+
+From this repo’s usual WSL deploy host:
+
+```text
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhaitLohwnV7yJ7s3pelNHuyWG4Gk3P5yMnoqnrLhcc me@MAYA
+```
+
 ## Funnel troubleshooting
 
 - Tailnet admin must allow [Funnel](https://tailscale.com/kb/1222/tailscale-funnel/) for your identity (ACL / node policy).

@@ -19,9 +19,10 @@ Set on the control plane (see [`.env.example`](../.env.example)):
 
 Starter manifest: [`scripts/github-app-manifest.json`](../scripts/github-app-manifest.json). [`scripts/setup-github-app.sh`](../scripts/setup-github-app.sh) embeds your control plane URL (default `https://hammer.tailf3701e.ts.net` for Tailscale Funnel dogfood; local/docker: `MDT_PUBLIC_URL=http://localhost:8080`). Start Funnel on Hammer with [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh). Callback: `/github/app/callback`.
 
-1. Create a manifest app pointing at your control plane URL or use `gh api` to create from that JSON.
-2. Install the app on the dogfood repository (contents read/write, pull requests, checks).
-3. Copy installation ID into `GITHUB_APP_INSTALLATION_ID`.
+1. Run `./scripts/setup-github-app.sh` and open the manifest URL in a browser. GitHub redirects to `{MDT_PUBLIC_URL}/github/app/callback?code=…` (Funnel must be public for Hammer; for bootstrap only you may use `MDT_PUBLIC_URL=http://127.0.0.1:8080` with a local control plane).
+2. Convert within one hour: `./scripts/convert-github-app-manifest.sh <code>` → writes `github-app.env` (not committed).
+3. Install the app on the dogfood repository; set `GITHUB_APP_INSTALLATION_ID` in that file.
+4. Merge onto the control plane: `./scripts/hammer/merge-env-file.sh ./github-app.env` (Hammer) or Coolify `manage_env` bulk update, then restart/redeploy.
 
 If the manifest expires, regenerate and reinstall; document the retry in your runbook.
 

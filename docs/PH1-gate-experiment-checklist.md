@@ -26,7 +26,7 @@ Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Comma
 | Check | Owner action |
 | --- | --- |
 | T0.6 acceptance #2 | Open PR; two reviewers sign [`threat-model.md`](threat-model.md) per [`threat-model-approval.md`](threat-model-approval.md) |
-| T1.8 App | On Hammer: [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh); then `MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net ./scripts/setup-github-app.sh`; set `GITHUB_APP_*` in `.env` |
+| T1.8 App | Funnel + `MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net ./scripts/setup-github-app.sh`; callback `code` → [`scripts/convert-github-app-manifest.sh`](../scripts/convert-github-app-manifest.sh); merge `GITHUB_APP_*` into `.env` / Coolify |
 | T1.8 live PR | Implementer run → draft PR on GitHub; installation token not in run logs | PAT/gh: `./scripts/ph1-git-publish-smoke.sh` (any host with `gh`) or `./scripts/hammer/smoke-git-publish.sh` on Hammer; App still required for installation-token path + `mydevtodos/gates` |
 | T1.15 live check | `mydevtodos/gates` **success** on candidate commit when CI + verdict pass |
 | T1.16 acc #3 full | Run T1.12 corpus through gates; replace correlated-error slice |
