@@ -16,7 +16,7 @@ Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Comma
 | T1.16 correlated errors | `correlated-errors.test.ts` | Slice passes until T1.12 corpus |
 | T0.6 content | [`docs/threat-model.md`](threat-model.md) | T0.6 threat rows + D-11 link |
 | CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | lint, test, build, smoke:gate |
-| T1.8 check reads (PAT) | `npm run smoke:github-checks` | Lists check-runs; `evaluateCiChecks` line printed |
+| T1.8 check reads (PAT) | `npm run smoke:github-checks` / PR head SHA | Lists check-runs; `evaluateCiChecks: success` when matrix jobs `verify (22)`/`(24)` pass |
 
 ## Human / environment gates (not automatable here)
 
