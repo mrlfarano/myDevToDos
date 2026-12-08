@@ -395,6 +395,8 @@ pre {
   tab-size: 2;
 }
 
+.code-example pre:focus-visible { outline-offset: -4px; }
+
 .yaml-comment { color: var(--light-muted); }
 .yaml-key { color: #9fdbb0; }
 .yaml-value { color: #ecc991; }
