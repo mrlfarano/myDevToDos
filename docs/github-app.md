@@ -22,7 +22,9 @@ Starter manifest: [`scripts/github-app-manifest.json`](../scripts/github-app-man
 1. Run `./scripts/setup-github-app.sh` and open the manifest URL in a browser. GitHub redirects to `{MDT_PUBLIC_URL}/github/app/callback?code=…` (Funnel must be public for Hammer; for bootstrap only you may use `MDT_PUBLIC_URL=http://127.0.0.1:8080` with a local control plane).
 2. Convert within one hour: `./scripts/convert-github-app-manifest.sh <code>` → writes `github-app.env` (not committed).
 3. Install the app on the dogfood repository; set `GITHUB_APP_INSTALLATION_ID` in that file.
-4. Merge onto the control plane: `./scripts/hammer/merge-env-file.sh ./github-app.env` (Hammer) or Coolify `manage_env` bulk update, then restart/redeploy.
+4. Merge onto the control plane: `./scripts/hammer/merge-env-file.sh ./github-app.env` (Hammer) or `./scripts/apply-github-app-env-coolify.sh ./github-app.env` + Coolify `manage_env`, then restart/redeploy.
+5. On Hammer with `gh` on PATH, set `MDT_GITHUB_APP_AUTO_CONVERT=1` and `MDT_REPO_ROOT` to the clone path so `/github/app/callback` runs `convert-github-app-manifest.sh` automatically.
+6. Verify: `EXPECT_INSTALLATION_TOKEN=200 npm run verify:ph1:live` (or Hammer `installation-token-smoke.sh`).
 
 If the manifest expires, regenerate and reinstall; document the retry in your runbook.
 

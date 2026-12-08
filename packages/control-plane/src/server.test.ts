@@ -491,6 +491,6 @@ stages:
       url: "/github/app/callback?code=test-manifest-code",
     });
     expect(response.statusCode).toBe(200);
-    expect(response.body).toContain("app-manifests/test-manifest-code/conversions");
+    expect(response.body).toContain("./scripts/convert-github-app-manifest.sh test-manifest-code");
   });
 });
