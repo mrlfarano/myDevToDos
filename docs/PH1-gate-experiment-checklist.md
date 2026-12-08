@@ -19,6 +19,7 @@ Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Comma
 | CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | lint, test, build, smoke:gate |
 | T1.8 check reads (PAT) | `npm run smoke:github-checks` / PR head SHA | Lists check-runs; `evaluateCiChecks: success` when matrix jobs `verify (22)`/`(24)` pass |
 | T1.8 App token mint | `npm run smoke:github-app` (`REQUIRE_GITHUB_APP=1` to fail if unset) | `check-github-app-smoke: ok` after `GITHUB_APP_*` on control plane |
+| T1.8 installation-token API | `./scripts/hammer/installation-token-smoke.sh` | `503 github_app_not_configured` until App env; `EXPECT_INSTALLATION_TOKEN=200` after |
 
 ## Human / environment gates (not automatable here)
 

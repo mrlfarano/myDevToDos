@@ -14,6 +14,14 @@ export MDT_DEPLOY_BRANCH=ph1/gate-experiment
 ./scripts/hammer/sync-gh-auth.sh   # copy gh token from your workstation; fixes invalid hammer gh login
 ```
 
+After creating the GitHub App, put `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` in a local file (one `KEY=value` per line, PEM as `\n` escapes) and run:
+
+```bash
+./scripts/hammer/merge-env-file.sh ./github-app.env
+EXPECT_INSTALLATION_TOKEN=200 ./scripts/hammer/installation-token-smoke.sh
+REQUIRE_GITHUB_APP=1 ./scripts/hammer/verify-stack.sh  # run verify-stack on host via ssh after merge
+```
+
 ## Ports
 
 - Control plane: **9080** (`PORT`)
