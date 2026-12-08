@@ -1,0 +1,33 @@
+name: Idea or question
+description: Propose a change, or ask before building.
+title: "[Idea] "
+labels: ["idea"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you wanted to do and what stopped you. A real example helps more than a general description.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like instead
+      description: Optional. If you have no proposal, leave this empty.
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today instead
+      description: The workaround, the other tool, or "nothing".
+    validations:
+      required: false
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to write a pull request for this, after a maintainer agrees on the approach.
+          required: false

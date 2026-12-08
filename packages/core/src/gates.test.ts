@@ -1,0 +1,200 @@
+import { type PipelineV0, parsePipelineYaml } from "@mydevtodos/pipeline";
+import { openStorage } from "@mydevtodos/storage";
+import { describe, expect, it } from "vitest";
+import { canLeaveVerify, recordCiStatus, recordVerdict } from "./gates.js";
+import { evaluateCiChecks, getCiChecksForHead, refreshCiCacheFromChecks } from "./github.js";
+import { type IssueSnapshot, ingestIssueSnapshot } from "./store.js";
+
+const PIPELINE: PipelineV0 = (() => {
+  const parsed = parsePipelineYaml(`
+version: 0
+stages:
+  - name: Build
+    kind: agent
+    role: implementer
+  - name: Verify
+    kind: mixed
+    role: reviewer
+  - name: Review
+    kind: manual
+roles:
+  implementer:
+    runtime: claude-code
+  reviewer:
+    runtime: claude-code
+`);
+  if (!parsed.ok) throw new Error("fixture");
+  return parsed.pipeline;
+})();
+
+describe("verify gate", () => {
+  it("refuses review without ci and verdict", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:1";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '1', 't', 'b', 'x', 'verify', 'x', 0, datetime('now'))`,
+      )
+      .run(id);
+    const gate = canLeaveVerify(storage, id);
+    expect(gate.allowed).toBe(false);
+    if (!gate.allowed) {
+      expect(gate.missing).toContain("head_commit");
+    }
+    storage.db.close();
+  });
+
+  it("allows review when ci and verdict pass for current head", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:2";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '2', 't', 'b', 'x', 'verify', 'x', 0, datetime('now'))`,
+      )
+      .run(id);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'https://example/pr/1', 'abc', 'branch', datetime('now'))`,
+      )
+      .run(id);
+    recordCiStatus(storage, id, "abc", "success");
+    recordVerdict(storage, id, "abc", "reviewer", "pass", "reviewer-runner");
+    const gate = canLeaveVerify(storage, id);
+    expect(gate.allowed).toBe(true);
+    storage.db.close();
+  });
+
+  it("blocks label move to review via ingest when evidence missing", () => {
+    const storage = openStorage(":memory:");
+    const base: IssueSnapshot = {
+      host: "github",
+      hostId: "9",
+      title: "x",
+      body: "criteria",
+      labels: ["agent:delegate", "stage:verify"],
+      observedAt: "2026-12-08T12:00:00.000Z",
+    };
+    ingestIssueSnapshot(storage, PIPELINE, base);
+    const result = ingestIssueSnapshot(storage, PIPELINE, {
+      ...base,
+      labels: ["agent:delegate", "stage:review"],
+      observedAt: "2026-12-08T12:01:00.000Z",
+    });
+    expect(result.action).toBe("gate_blocked");
+    const item = storage.db
+      .prepare(`SELECT stage_key FROM work_items WHERE host_id = '9'`)
+      .get() as { stage_key: string };
+    expect(item.stage_key).toBe("verify");
+    storage.db.close();
+  });
+
+  it("returns review_entered when gate allows label move to review", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:10";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '10', 't', 'b', 'x', 'verify', 'x', 0, datetime('now'))`,
+      )
+      .run(id);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'u', 'abc', 'b', datetime('now'))`,
+      )
+      .run(id);
+    recordCiStatus(storage, id, "abc", "success");
+    recordVerdict(storage, id, "abc", "reviewer", "pass", "r");
+    const base: IssueSnapshot = {
+      host: "github",
+      hostId: "10",
+      title: "x",
+      body: "criteria",
+      labels: ["agent:delegate", "stage:verify"],
+      observedAt: "2026-12-08T12:00:00.000Z",
+    };
+    ingestIssueSnapshot(storage, PIPELINE, base);
+    const result = ingestIssueSnapshot(storage, PIPELINE, {
+      ...base,
+      labels: ["agent:delegate", "stage:review"],
+      observedAt: "2026-12-08T12:01:00.000Z",
+    });
+    expect(result.action).toBe("review_entered");
+    storage.db.close();
+  });
+});
+
+describe("ci check cache (T1.8)", () => {
+  it("stores check names and conclusions for the card", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:99";
+    const checks = [
+      { name: "ci", conclusion: "success", app: { slug: "github-actions" } },
+      { name: "lint", conclusion: "skipped", app: { slug: "github-actions" } },
+    ];
+    refreshCiCacheFromChecks(storage, id, "abc", checks);
+    expect(getCiChecksForHead(storage, id, "abc")).toEqual(checks);
+    storage.db.close();
+  });
+});
+
+describe("ci producer check", () => {
+  it("does not count success from a non-actions producer named ci", () => {
+    expect(
+      evaluateCiChecks([{ name: "ci", conclusion: "success", app: { slug: "some-other-app" } }]),
+    ).toBe("failure");
+  });
+
+  it("does not use ci success on a stale head sha", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:3";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '3', 't', 'b', 'x', 'verify', 'x', 0, datetime('now'))`,
+      )
+      .run(id);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'u', 'new', 'b', datetime('now'))`,
+      )
+      .run(id);
+    recordCiStatus(storage, id, "old", "success");
+    recordVerdict(storage, id, "new", "reviewer", "pass", "r");
+    const gate = canLeaveVerify(storage, id);
+    expect(gate.allowed).toBe(false);
+    storage.db.close();
+  });
+
+  it("counts github-actions ci success", () => {
+    expect(
+      evaluateCiChecks([{ name: "ci", conclusion: "success", app: { slug: "github-actions" } }]),
+    ).toBe("success");
+  });
+
+  it("requires every matrix verify job to succeed", () => {
+    const bothOk = [
+      { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
+      { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
+    ];
+    expect(evaluateCiChecks(bothOk)).toBe("success");
+    const onePending = [
+      { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
+      { name: "verify", conclusion: null, app: { slug: "github-actions" } },
+    ];
+    expect(evaluateCiChecks(onePending)).toBe("pending");
+  });
+
+  it("does not count skipped or neutral ci conclusions (T1.15 acc #4)", () => {
+    expect(
+      evaluateCiChecks([{ name: "ci", conclusion: "skipped", app: { slug: "github-actions" } }]),
+    ).toBe("failure");
+    expect(
+      evaluateCiChecks([{ name: "ci", conclusion: "neutral", app: { slug: "github-actions" } }]),
+    ).toBe("failure");
+  });
+});

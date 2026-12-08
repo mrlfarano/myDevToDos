@@ -31,7 +31,7 @@ h1, h2, h3 { line-height: 1.1; }
 a { color: var(--green); text-underline-offset: 0.2em; }
 a:hover { text-decoration-thickness: 2px; }
 button { font: inherit; cursor: pointer; }
-code { font-family: var(--mono); }
+code { font-family: var(--mono); overflow-wrap: anywhere; }
 
 :focus-visible {
   outline: 2px solid #3b7949;
@@ -82,7 +82,7 @@ code { font-family: var(--mono); }
   align-items: center;
   gap: 0.65rem;
   color: var(--ink);
-  font-size: 1.15rem;
+  font-size: min(1.15rem, 5vw);
   font-weight: 760;
   letter-spacing: -0.035em;
   text-decoration: none;
@@ -91,20 +91,20 @@ code { font-family: var(--mono); }
 
 .brand-mark {
   position: relative;
-  width: 1.75rem;
-  height: 1.75rem;
-  border-radius: 0.45rem;
+  width: 1.52em;
+  height: 1.52em;
+  border-radius: 0.39em;
   background: var(--dark);
 }
 
 .brand-mark::after {
   position: absolute;
-  top: 0.42rem;
-  left: 0.49rem;
-  width: 0.74rem;
-  height: 0.43rem;
+  top: 0.365em;
+  left: 0.426em;
+  width: 0.643em;
+  height: 0.374em;
   border: solid var(--lime);
-  border-width: 0 0 0.14rem 0.14rem;
+  border-width: 0 0 0.122em 0.122em;
   content: "";
   transform: rotate(-45deg);
 }
@@ -163,7 +163,7 @@ nav a:hover { text-decoration: underline; }
 h1 {
   max-width: 11ch;
   margin-block: 1.1rem 1.3rem;
-  font-size: clamp(3rem, 5.7vw, 5.25rem);
+  font-size: clamp(min(3rem, 15vw), 5.7vw, 5.25rem);
   font-weight: 760;
   letter-spacing: -0.077em;
   line-height: 0.99;
@@ -228,6 +228,7 @@ h1 em {
 
 .demo-header, .code-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
@@ -247,12 +248,12 @@ h1 em {
 }
 
 .demo-body { padding: clamp(0.95rem, 2vw, 1.5rem); }
-.demo-repo { margin-bottom: 0.4rem; color: var(--light-muted); font: 0.875rem/1.45 var(--mono); }
+.demo-repo { margin-bottom: 0.4rem; color: var(--light-muted); font: 0.875rem/1.45 var(--mono); overflow-wrap: anywhere; }
 .demo-body h2 { font-size: clamp(1.2rem, 2vw, 1.55rem); letter-spacing: -0.035em; }
 
 .demo-stages {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 0.42rem;
   margin-top: 1.1rem;
 }
@@ -266,6 +267,8 @@ h1 em {
   color: var(--light-ink);
   font: 0.875rem/1.3 var(--mono);
 }
+
+.demo-stages button { flex: 1 1 calc((100% - 0.84rem) / 3); min-width: max-content; }
 
 .demo-stages button:hover, .demo-action:hover, #copy-example:hover { border-color: var(--lime); }
 
@@ -286,6 +289,7 @@ h1 em {
 
 .demo-panel-title, .evidence li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.55rem;
 }
@@ -324,7 +328,7 @@ h1 em {
 .section { padding-block: clamp(3rem, 6.3vw, 5.5rem); }
 
 .section h2, .config-section h2 {
-  font-size: clamp(2rem, 3.55vw, 3.25rem);
+  font-size: clamp(min(2rem, 11.5vw), 3.55vw, 3.25rem);
   font-weight: 750;
   letter-spacing: -0.062em;
   text-wrap: balance;
@@ -383,7 +387,7 @@ h1 em {
 .config-details dd { margin-top: 0.15rem; }
 
 .code-example { min-width: 0; }
-.code-header { min-height: 3.55rem; }
+.code-header { min-height: 3.55rem; font-size: min(0.875rem, 5.4vw); }
 .code-header code { color: var(--light-ink); }
 
 pre {

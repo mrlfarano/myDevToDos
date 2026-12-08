@@ -1,0 +1,17 @@
+{
+  "name": "myDevToDos",
+  "url": "https://github.com/mrlfarano/myDevToDos",
+  "hook_attributes": {
+    "active": false
+  },
+  "redirect_url": "http://localhost:8080/github/app/callback",
+  "callback_url": "http://localhost:8080/github/app/callback",
+  "public": false,
+  "default_permissions": {
+    "contents": "write",
+    "pull_requests": "write",
+    "checks": "write",
+    "metadata": "read"
+  },
+  "default_events": ["pull_request", "check_run", "check_suite"]
+}
