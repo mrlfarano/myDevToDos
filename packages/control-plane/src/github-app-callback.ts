@@ -20,9 +20,11 @@ export function registerGitHubAppCallback(app: FastifyInstance): void {
     if (process.env.MDT_GITHUB_APP_AUTO_CONVERT === "1" && existsSync(convert)) {
       try {
         await execFileAsync(convert, [code, `${root}/github-app.env`], { cwd: root });
-        return reply.type("text/plain").send(
-          `GitHub App manifest converted.\n\nWrote ${root}/github-app.env\nInstall the app on the dogfood repo, set GITHUB_APP_INSTALLATION_ID, then merge with scripts/hammer/merge-env-file.sh or Coolify env and restart.`,
-        );
+        return reply
+          .type("text/plain")
+          .send(
+            `GitHub App manifest converted.\n\nWrote ${root}/github-app.env\nInstall the app on the dogfood repo, set GITHUB_APP_INSTALLATION_ID, then merge with scripts/hammer/merge-env-file.sh or Coolify env and restart.`,
+          );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return reply.status(500).type("text/plain").send(`Manifest conversion failed: ${message}`);
