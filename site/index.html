@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="myDevToDos is an open-source project for self-hosted coding-agent workflows. Learn how stages, evidence gates, and human review turn a work item into a reviewable pull request.">
+  <meta name="theme-color" content="#f6f7f1">
+  <title>myDevToDos · Self-hosted coding-agent workflows</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true"></span>myDevToDos</a>
+      <nav aria-label="Main navigation">
+        <a href="#workflow">Workflow</a>
+        <a href="#configuration">Configuration</a>
+        <a href="#self-hosting">Self-hosting</a>
+      </nav>
+      <a class="repo-link" href="https://github.com/mrlfarano/myDevToDos">GitHub</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top" aria-labelledby="hero-title">
+      <div class="wrap hero-inner">
+        <div>
+          <p class="project-status"><span aria-hidden="true"></span> Open-source project in development</p>
+          <h1 id="hero-title">Coding-agent workflows <em>with&nbsp;proof.</em></h1>
+          <p class="hero-copy">myDevToDos is designed to take a scoped work item through implementation, verification, and human review. Your team defines the rules and runs the workflow on its own infrastructure.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#workflow">Explore the workflow</a>
+            <a class="button button-secondary" href="#self-hosting">Plan your setup</a>
+          </div>
+        </div>
+
+        <div class="demo-frame">
+          <div class="demo">
+            <div class="demo-header">
+              <div class="window-controls" aria-hidden="true"><i></i><i></i><i></i></div>
+              <span>Example run</span>
+              <span>PR #42</span>
+            </div>
+            <div class="demo-body">
+              <p class="demo-repo">example/repo</p>
+              <h2>Add CSV export to invoices</h2>
+              <div class="demo-stages" role="group" aria-label="Inspect an example stage" hidden>
+                <button type="button" data-stage="build" aria-pressed="false">Build</button>
+                <button type="button" data-stage="verify" aria-pressed="true">Verify</button>
+                <button type="button" data-stage="review" aria-pressed="false">Review</button>
+              </div>
+              <div class="demo-panel" aria-live="polite" aria-atomic="true">
+                <div class="demo-panel-title">
+                  <h3 id="demo-title">Exit gate</h3>
+                  <span class="demo-status" id="demo-status" data-tone="blocked">Blocked</span>
+                </div>
+                <ul class="evidence" id="demo-evidence">
+                  <li><span class="result" data-tone="passed">Pass</span> Lint</li>
+                  <li><span class="result" data-tone="blocked">Fail</span> Invoice export tests</li>
+                </ul>
+                <p id="demo-note">Review waits for the required check to pass.</p>
+              </div>
+              <button type="button" class="demo-action" id="demo-action" hidden>Simulate passing CI</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section wrap" id="workflow" aria-labelledby="workflow-title">
+      <h2 id="workflow-title">From work item to reviewed PR</h2>
+      <p class="section-intro">A stage defines who acts, which tools and skills are allowed, and what has to be true before work can move forward.</p>
+      <ol class="workflow">
+        <li>
+          <span class="step-label">01 / Ready</span>
+          <h3>Scope the work</h3>
+          <p>Pick a repository and write acceptance criteria someone can check. Assign the work to an agent role.</p>
+        </li>
+        <li>
+          <span class="step-label">02 / Build</span>
+          <h3>Delegate the change</h3>
+          <p>A runner starts the configured coding agent in an isolated workspace. The agent opens a draft pull request and can ask the team for input.</p>
+        </li>
+        <li>
+          <span class="step-label">03 / Verify</span>
+          <h3>Check the evidence</h3>
+          <p>The gate checks the required CI results or artifacts for the current change. Missing or failing evidence keeps the item from advancing.</p>
+        </li>
+        <li>
+          <span class="step-label">04 / Review</span>
+          <h3>Decide what ships</h3>
+          <p>A person reviews the diff and the evidence, then approves the change or sends it back. GitHub and CI remain responsible for merge and deployment.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="config-section" id="configuration" aria-labelledby="config-title">
+      <div class="wrap config-grid">
+        <div>
+          <h2 id="config-title">Put workflow rules in Git</h2>
+          <p class="section-intro">The proposed <code>mydevtodos.yaml</code> describes the workflow for a repository. Review changes to agent behavior alongside the code they affect.</p>
+          <dl class="config-details">
+            <div>
+              <dt>Stages and roles</dt>
+              <dd>Choose which steps are automated and which require a person. A role selects a runtime and can bind instructions, models, and version-pinned skills.</dd>
+            </div>
+            <div>
+              <dt>Exit gates</dt>
+              <dd>Name the evidence a stage must produce, such as a required CI check, and where human approval is required.</dd>
+            </div>
+            <div>
+              <dt>Credentials and policy</dt>
+              <dd>Keep credentials in the instance’s secret store. Set tool permissions, repository scope, and spending limits for your team.</dd>
+            </div>
+          </dl>
+        </div>
+
+        <figure class="code-example">
+          <figcaption class="code-header">
+            <code>mydevtodos.yaml</code>
+            <button type="button" id="copy-example" hidden>Copy YAML</button>
+          </figcaption>
+          <pre><code id="yaml-example"><span class="yaml-comment"># Illustrative example. Schema is still in design.</span>
+<span class="yaml-key">version</span>: <span class="yaml-value">1</span>
+<span class="yaml-key">roles</span>:
+  <span class="yaml-key">implementer</span>:
+    <span class="yaml-key">runtime</span>: <span class="yaml-value">claude-code</span>
+<span class="yaml-key">stages</span>:
+  - <span class="yaml-key">name</span>: <span class="yaml-value">Build</span>
+    <span class="yaml-key">kind</span>: <span class="yaml-value">agent</span>
+    <span class="yaml-key">role</span>: <span class="yaml-value">implementer</span>
+  - <span class="yaml-key">name</span>: <span class="yaml-value">Verify</span>
+    <span class="yaml-key">exit_gates</span>:
+      <span class="yaml-key">required_checks</span>: <span class="yaml-value">[lint, invoice-export-tests]</span>
+  - <span class="yaml-key">name</span>: <span class="yaml-value">Review</span>
+    <span class="yaml-key">kind</span>: <span class="yaml-value">manual</span>
+    <span class="yaml-key">exit_gates</span>:
+      <span class="yaml-key">human_approval</span>: <span class="yaml-value">true</span></code></pre>
+          <span class="visually-hidden" id="copy-status" role="status"></span>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section wrap hosting" id="self-hosting" aria-labelledby="hosting-title">
+      <div>
+        <h2 id="hosting-title">Run it on your infrastructure</h2>
+        <p class="section-intro">The self-hosted design puts the control plane and runners on machines your team operates. GitHub hosts the code and pull requests. Your chosen model provider processes requests from the coding agent.</p>
+        <aside class="availability" aria-labelledby="availability-title">
+          <h3 id="availability-title">Installation status</h3>
+          <p>The application, installer, and supported configuration schema are still in development. Docker Compose on a single server is the planned first deployment path.</p>
+          <a href="https://github.com/mrlfarano/myDevToDos/releases">Follow releases</a>
+        </aside>
+      </div>
+      <div class="hosting-plan">
+        <h3>What a setup will require</h3>
+        <ol>
+          <li><strong>Deploy the control plane.</strong> Provide a server, HTTPS, and persistent storage for run history and evidence.</li>
+          <li><strong>Connect a repository.</strong> Authorize the GitHub integration for the repositories it needs and identify the CI checks for your gates.</li>
+          <li><strong>Register a runner.</strong> Give it isolated workspaces and scoped credentials. Supply a model API key through the instance’s secret store. Claude Code and Codex are the first planned runtimes.</li>
+          <li><strong>Run a small work item.</strong> Choose a task with clear criteria and confirm that the pipeline collects evidence and waits for review.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section wrap faq" id="faq" aria-labelledby="faq-title">
+      <div>
+        <h2 id="faq-title">Common questions</h2>
+        <p class="section-intro">See the repository for project updates and open discussions.</p>
+      </div>
+      <div class="faq-items">
+        <details>
+          <summary>Will I need to move my issues?</summary>
+          <p>GitHub is the first planned code host. The team is evaluating whether work items start in GitHub Issues or in a built-in board.</p>
+        </details>
+        <details>
+          <summary>What counts as proof?</summary>
+          <p>A pipeline can require CI checks, test results, a diff, or an explicit approval. Evidence should apply to the current change so a new commit can trigger fresh verification.</p>
+        </details>
+        <details>
+          <summary>Where does my data go?</summary>
+          <p>In the planned setup, your installation keeps run records and evidence on your infrastructure. The integrations you enable exchange data with GitHub, your model provider, and any connected services.</p>
+        </details>
+        <details>
+          <summary>Where can I give feedback?</summary>
+          <p>Open an issue with the workflow you’d like to run, the tools you already use, or the evidence your team needs before accepting a change.</p>
+          <a href="https://github.com/mrlfarano/myDevToDos/issues">Go to GitHub Issues</a>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true"></span>myDevToDos</a>
+      <nav aria-label="Project links">
+        <a href="https://github.com/mrlfarano/myDevToDos">Source</a>
+        <a href="https://github.com/mrlfarano/myDevToDos/issues">Issues</a>
+        <a href="https://github.com/mrlfarano/myDevToDos/releases">Releases</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
