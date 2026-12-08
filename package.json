@@ -19,6 +19,7 @@
     "check:licenses": "node scripts/check-licenses.mjs",
     "smoke:gate": "node scripts/gate-flow-smoke.mjs",
     "smoke:github-checks": "node scripts/github-check-runs-smoke.mjs",
+    "smoke:github-app": "node scripts/check-github-app-smoke.mjs",
     "verify:ph1": "npm run smoke:gate && npm run smoke:github-checks"
   },
   "devDependencies": {

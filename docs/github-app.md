@@ -35,6 +35,17 @@ Gate **publish** uses `POST /repos/{owner}/{repo}/check-runs` with name `mydevto
 
 With `gh auth login`, run `npm run smoke:github-checks` to call the same `listCommitCheckRuns` path as the control plane (uses `gh auth token` when `GITHUB_TOKEN` is unset). On pull request heads you should see a **`verify`** check from GitHub Actions once [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is on the default branch.
 
+## Smoke
+
+After `npm run build` and setting `GITHUB_APP_*`:
+
+```bash
+npm run smoke:github-app
+REQUIRE_GITHUB_APP=1 npm run smoke:github-app   # fails when env missing
+```
+
+On Hammer: `./scripts/hammer/verify-stack.sh` (health, git, gh auth, App smoke).
+
 ## Fallback without App
 
 When App env vars are unset, the runner falls back to `gh` and `GITHUB_TOKEN` for push/PR. Gate check publishing is skipped until the App is configured. Helper: [`scripts/setup-github-app.sh`](../scripts/setup-github-app.sh).
