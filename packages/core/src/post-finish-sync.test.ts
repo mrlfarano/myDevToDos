@@ -34,7 +34,10 @@ describe("syncCiForWorkItem", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({
-        check_runs: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+        check_runs: [
+          { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+          { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
+        ],
       }),
     });
 
