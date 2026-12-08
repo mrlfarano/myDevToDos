@@ -79,4 +79,3 @@ tail -f ~/dev/work-midnalabs/myDevToDos/logs/com.mydevtodos.control-plane.log
 - `.env` is not rsynced; `MDT_RUNNER_SETUP_TOKEN` is generated once on first deploy.
 - Do not commit Hammer’s `.env`.
 - Funnel exposes the control plane to the internet; keep PH1 stub/real runs scoped to dogfood repo and maintainer-only labels.
-
