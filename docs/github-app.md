@@ -17,7 +17,7 @@ Set on the control plane (see [`.env.example`](../.env.example)):
 
 ## Manifest flow (one hour)
 
-Starter manifest: [`scripts/github-app-manifest.json`](../scripts/github-app-manifest.json). Set `redirect_url` / `callback_url` to your control plane (default manifest uses `http://localhost:8080/github/app/callback`; the control plane serves instructions at that path after redirect).
+Starter manifest: [`scripts/github-app-manifest.json`](../scripts/github-app-manifest.json). [`scripts/setup-github-app.sh`](../scripts/setup-github-app.sh) embeds your control plane URL (default `http://localhost:8080`; Hammer: `MDT_PUBLIC_URL=http://192.168.50.3:9080 ./scripts/setup-github-app.sh`). The control plane serves instructions at `/github/app/callback` after redirect.
 
 1. Create a manifest app pointing at your control plane URL or use `gh api` to create from that JSON.
 2. Install the app on the dogfood repository (contents read/write, pull requests, checks).

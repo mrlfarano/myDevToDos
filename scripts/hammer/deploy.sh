@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Deploy myDevToDos to hammer (la@192.168.50.3): git clone/pull + launchd.
+set -euo pipefail
+HOST="${MDT_DEPLOY_HOST:-la@192.168.50.3}"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+DEST="${MDT_DEPLOY_DEST:-~/dev/work-midnalabs/myDevToDos}"
+BRANCH="${MDT_DEPLOY_BRANCH:-ph1/gate-experiment}"
+REPO_URL="${MDT_DEPLOY_REPO:-https://github.com/mrlfarano/myDevToDos.git}"
+MODE="${MDT_DEPLOY_MODE:-git}"
+
+if [ "$MODE" = "rsync" ]; then
+  echo "Rsync mode: $ROOT -> $HOST:$DEST"
+  rsync -az --delete \
+    --exclude node_modules \
+    --exclude .git \
+    --exclude data \
+    --exclude .env \
+    "$ROOT/" "$HOST:$DEST/"
+elif [ "$MODE" = "git" ]; then
+  echo "Git mode: $REPO_URL ($BRANCH) -> $HOST:$DEST"
+  ssh "$HOST" "bash -s" -- "$DEST" "$BRANCH" "$REPO_URL" <<'PREP'
+set -euo pipefail
+DEST="${1/#\~/$HOME}"
+BRANCH="$2"
+REPO_URL="$3"
+PARENT="$(dirname "$DEST")"
+mkdir -p "$PARENT"
+if [ -d "$DEST" ] && [ ! -d "$DEST/.git" ]; then
+  echo "Migrating non-git deploy at $DEST to git clone"
+  BK="$(mktemp -d)"
+  [ -f "$DEST/.env" ] && cp "$DEST/.env" "$BK/.env"
+  [ -d "$DEST/data" ] && cp -R "$DEST/data" "$BK/data"
+  rm -rf "$DEST"
+  git clone --branch "$BRANCH" -- "$REPO_URL" "$DEST"
+  [ -f "$BK/.env" ] && cp "$BK/.env" "$DEST/.env"
+  [ -d "$BK/data" ] && mkdir -p "$DEST" && cp -R "$BK/data" "$DEST/data"
+  rm -rf "$BK"
+fi
+if [ -d "$DEST/.git" ]; then
+  cd "$DEST"
+  git fetch origin
+  git checkout "$BRANCH"
+  git pull --ff-only origin "$BRANCH"
+elif [ ! -e "$DEST" ]; then
+  git clone --branch "$BRANCH" -- "$REPO_URL" "$DEST"
+else
+  echo "Refusing to clone: $DEST exists but is not a git repo (remove it or use rsync mode)" >&2
+  exit 1
+fi
+PREP
+else
+  echo "Unknown MDT_DEPLOY_MODE=$MODE (use git or rsync)" >&2
+  exit 1
+fi
+
+echo "Building and installing launchd agents on $HOST"
+ssh "$HOST" "bash -s" -- "$DEST" <<'REMOTE'
+set -euo pipefail
+DEST="${1/#\~/$HOME}"
+cd "$DEST"
+export NVM_DIR="$HOME/.nvm"
+# shellcheck source=/dev/null
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+nvm use 24 2>/dev/null || nvm use default
+npm ci
+npm run build
+mkdir -p "$DEST/data" "$DEST/logs"
+if [ ! -f "$DEST/.env" ]; then
+  TOKEN="$(openssl rand -hex 16)"
+  cat >"$DEST/.env" <<ENV
+# Default 9080/9081 — Hammer often uses 8080 (python) and 8081 (llama-server)
+PORT=9080
+SQLITE_PATH=$DEST/data/mydevtodos.sqlite
+STATIC_ROOT=$DEST/packages/web/dist
+MDT_PIPELINE_PATH=$DEST/mydevtodos.yaml
+MDT_RUNNER_SETUP_TOKEN=${TOKEN}
+RUNNER_PORT=9081
+MDT_CONTROL_PLANE_URL=http://127.0.0.1:9080
+MDT_RUNNER_NAME=hammer-runner
+MDT_RUNNER_ROLE=implementer
+MDT_REPO_ROOT=$DEST
+MDT_RUNNER_STUB=1
+GITHUB_OWNER=mrlfarano
+GITHUB_REPO=myDevToDos
+ENV
+  echo "Wrote $DEST/.env (saved MDT_RUNNER_SETUP_TOKEN there)"
+fi
+# shellcheck disable=SC1091
+set -a && source "$DEST/.env" && set +a
+LAUNCH_DIR="$HOME/Library/LaunchAgents"
+mkdir -p "$LAUNCH_DIR" "$DEST/logs"
+for label in com.mydevtodos.control-plane com.mydevtodos.runner; do
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+done
+write_plist() {
+  local label=$1
+  local program=$2
+  local outfile="$LAUNCH_DIR/$label.plist"
+  cat >"$outfile" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>WorkingDirectory</key><string>$DEST</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-lc</string>
+    <string>export NVM_DIR="$HOME/.nvm"; . "\$NVM_DIR/nvm.sh"; nvm use 24 2>/dev/null || nvm use default; set -a; source "$DEST/.env"; set +a; exec $program</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$DEST/logs/${label}.log</string>
+  <key>StandardErrorPath</key><string>$DEST/logs/${label}.err.log</string>
+</dict>
+</plist>
+PLIST
+  launchctl bootstrap "gui/$(id -u)" "$outfile"
+  launchctl enable "gui/$(id -u)/$label"
+  launchctl kickstart -k "gui/$(id -u)/$label"
+}
+write_plist com.mydevtodos.control-plane "node $DEST/packages/control-plane/dist/server.js"
+write_plist com.mydevtodos.runner "node $DEST/packages/runner/dist/runner.js"
+sleep 3
+CP_PORT="${PORT:-9080}"
+RN_PORT="${RUNNER_PORT:-9081}"
+curl -fsS "http://127.0.0.1:${CP_PORT}/health"
+echo ""
+curl -fsS "http://127.0.0.1:${RN_PORT}/health"
+echo ""
+echo "UI: http://192.168.50.3:${CP_PORT}"
+REMOTE
