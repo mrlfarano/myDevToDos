@@ -40,7 +40,10 @@ if [ -d "$DEST/.git" ]; then
   cd "$DEST"
   git fetch origin
   git checkout "$BRANCH"
-  git pull --ff-only origin "$BRANCH"
+  if ! git pull --ff-only origin "$BRANCH"; then
+    echo "Resetting $DEST to origin/$BRANCH (local commits discarded)"
+    git reset --hard "origin/$BRANCH"
+  fi
 elif [ ! -e "$DEST" ]; then
   git clone --branch "$BRANCH" -- "$REPO_URL" "$DEST"
 else
