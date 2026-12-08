@@ -20,7 +20,8 @@
     "smoke:gate": "node scripts/gate-flow-smoke.mjs",
     "smoke:github-checks": "node scripts/github-check-runs-smoke.mjs",
     "smoke:github-app": "node scripts/check-github-app-smoke.mjs",
-    "verify:ph1": "npm run smoke:gate && npm run smoke:github-checks"
+    "verify:ph1": "npm run smoke:gate && npm run smoke:github-checks",
+    "verify:ph1:live": "bash scripts/verify-ph1-live.sh"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.8",

@@ -1,6 +1,6 @@
 # PH1 gate experiment — completion checklist
 
-Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Commands assume repo root after `npm ci && npm run build`. Quick smoke bundle (no unit tests): `npm run verify:ph1`.
+Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Commands assume repo root after `npm ci && npm run build`. Quick smoke bundle (no unit tests): `npm run verify:ph1`. With `MDT_CONTROL_PLANE_URL` + `MDT_RUNNER_SETUP_TOKEN`: `npm run verify:ph1:live`.
 
 ## Automated evidence (agent-verifiable)
 
