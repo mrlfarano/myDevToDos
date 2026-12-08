@@ -81,7 +81,7 @@ Deploy scripts use `ssh la@192.168.50.3` (or `MDT_DEPLOY_HOST`). If you see **Pe
 From this repo’s usual WSL deploy host:
 
 ```text
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhaitLohwnV7yJ7s3pelNHuyWG4Gk3P5yMnoqnrLhcc me@MAYA
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB9P4N8FqkSlqN73XH+tdNvijQ3mMfjq/x3Y8AuKEanf me@MAYA
 ```
 
 ## Funnel troubleshooting
