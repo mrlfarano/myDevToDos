@@ -459,6 +459,30 @@ stages:
     expect(row?.ciChecks?.[0]?.name).toBe("verify");
   });
 
+  it("seeds pull request via smoke API with setup token (PH1 remote gate smoke)", async () => {
+    process.env.MDT_RUNNER_SETUP_TOKEN = "smoke-setup";
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/smoke/pull-request",
+      headers: { authorization: "Bearer smoke-setup" },
+      payload: {
+        workItemId: "github:99",
+        number: 1,
+        url: "https://example/pr/1",
+        headSha: "abc",
+        branch: "mdt/x",
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    const row = storage.db
+      .prepare(`SELECT head_sha FROM pull_requests WHERE work_item_id = 'github:99'`)
+      .get() as { head_sha: string };
+    expect(row.head_sha).toBe("abc");
+    delete process.env.MDT_RUNNER_SETUP_TOKEN;
+  });
+
   it("returns manifest conversion instructions on github app callback", async () => {
     const storage = openStorage(":memory:");
     app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });

@@ -26,6 +26,7 @@ import {
   syncCiForWorkItem,
   touchRunner,
   tryAutoReviewerVerdict,
+  upsertPullRequest,
 } from "@mydevtodos/core";
 import type { HealthStatus } from "@mydevtodos/protocol";
 import { pingStorage, type Storage } from "@mydevtodos/storage";
@@ -243,6 +244,30 @@ export function buildApp(options: AppOptions): FastifyInstance {
         conclusion: gate.allowed ? "success" : "pending",
       }).catch(() => undefined);
     }
+    return { ok: true };
+  });
+
+  app.post<{
+    Body: {
+      workItemId: string;
+      number: number;
+      url: string;
+      headSha: string;
+      branch: string;
+    };
+  }>("/api/v1/smoke/pull-request", async (request, reply) => {
+    const setup = process.env.MDT_RUNNER_SETUP_TOKEN;
+    const headerToken = bearerToken(request.headers.authorization);
+    if (setup && headerToken !== setup) {
+      return reply.status(401).send({ error: "invalid_setup_token" });
+    }
+    upsertPullRequest(storage, {
+      workItemId: request.body.workItemId,
+      number: request.body.number,
+      url: request.body.url,
+      headSha: request.body.headSha,
+      branch: request.body.branch,
+    });
     return { ok: true };
   });
 
