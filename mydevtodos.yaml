@@ -1,0 +1,18 @@
+# Pipeline for the myDevToDos repository (experiment track).
+version: 0
+stages:
+  - name: Build
+    kind: agent
+    role: implementer
+  - name: Verify
+    kind: mixed
+    role: reviewer
+  - name: Review
+    kind: manual
+roles:
+  implementer:
+    runtime: claude-code
+    model: default
+  reviewer:
+    runtime: claude-code
+    model: default

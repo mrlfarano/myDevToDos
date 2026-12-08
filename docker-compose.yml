@@ -1,0 +1,40 @@
+services:
+  control-plane:
+    build:
+      context: .
+      dockerfile: docker/control-plane.Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      SQLITE_PATH: /data/mydevtodos.sqlite
+      STATIC_ROOT: /app/packages/web/dist
+    volumes:
+      - mdt-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  runner:
+    build:
+      context: .
+      dockerfile: docker/runner.Dockerfile
+    ports:
+      - "8081:8081"
+    environment:
+      MDT_CONTROL_PLANE_URL: http://control-plane:8080
+      RUNNER_PORT: "8081"
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/health').then(r=>r.json()).then(b=>process.exit(b.status==='ok'?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  mdt-data:

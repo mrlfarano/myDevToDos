@@ -1,0 +1,6 @@
+# R0.1 smoke capture (Dec 8, 2026)
+# Command: claude -p 'Reply with exactly: smoke-ok' --verbose --output-format stream-json --max-turns 1 --disallowedTools WebFetch --disallowedTools WebSearch
+# cwd: /tmp (default user CLAUDE_CONFIG_DIR — plugins/MCP visible in init line; production runner must use isolated config per report)
+# Version: 2.1.337
+
+{"type":"result","subtype":"success","result":"smoke-ok","total_cost_usd":0.08973162,"session_id":"ad29e3c9-87e8-428d-98ef-9c1a77684564","is_error":false}

@@ -1,0 +1,37 @@
+# PH1 gate experiment — completion checklist
+
+Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Commands assume repo root after `npm ci && npm run build`. Quick smoke bundle (no unit tests): `npm run verify:ph1`.
+
+## Automated evidence (agent-verifiable)
+
+| Check | Command / artifact | Expected |
+| --- | --- | --- |
+| R0.1 report | [`docs/research/R0.1-claude-headless.md`](research/R0.1-claude-headless.md) | Profile, controls table, smoke log |
+| T1.6 adapter | `npm test -w @mydevtodos/adapters-claude` | Pass; `run-args`, `events`, overlay tests |
+| T1.6 runner wire | `npm test` + [`packages/runner/src/execute-run.ts`](../packages/runner/src/execute-run.ts) | Implements worktree + adapter |
+| T1.8 acc #3 logs | `npm test -w @mydevtodos/control-plane` (`persists redacted tokens…`) | `ghs_*` stripped on `finishRun` |
+| Segment cost | `npm test -w @mydevtodos/core` (`runs.test.ts`) | Delta charging |
+| T1.15/T1.16 gate | `npm run smoke:gate` | `gate-flow-smoke: ok` |
+| T1.15 API paths | `npm test -w @mydevtodos/control-plane` | `allows review after CI and reviewer verdict via API` |
+| T1.16 correlated errors | `correlated-errors.test.ts` | Slice passes until T1.12 corpus |
+| T0.6 content | [`docs/threat-model.md`](threat-model.md) | T0.6 threat rows + D-11 link |
+| CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | lint, test, build, smoke:gate |
+| T1.8 check reads (PAT) | `npm run smoke:github-checks` | Lists check-runs; `evaluateCiChecks` line printed |
+
+## Human / environment gates (not automatable here)
+
+| Check | Owner action |
+| --- | --- |
+| T0.6 acceptance #2 | Open PR; two reviewers sign [`threat-model.md`](threat-model.md) per [`threat-model-approval.md`](threat-model-approval.md) |
+| T1.8 App | Run [`scripts/setup-github-app.sh`](../scripts/setup-github-app.sh); set `GITHUB_APP_*` in `.env` |
+| T1.8 live PR | Implementer run → draft PR on GitHub; installation token not in run logs |
+| T1.15 live check | `mydevtodos/gates` **success** on candidate commit when CI + verdict pass |
+| T1.16 acc #3 full | Run T1.12 corpus through gates; replace correlated-error slice |
+| R0.1 live negatives | `RUN_CLAUDE_NEGATIVE=1` + `npm test -w @mydevtodos/adapters-claude` with Claude installed |
+
+## Suggested live dry run
+
+1. Control plane + runner with `MDT_RUNNER_STUB=0`, `ANTHROPIC_API_KEY`, matching `MDT_RUNNER_SETUP_TOKEN`.
+2. Ingest test issue with `agent:delegate` + `stage:build`; wait for PR link on card.
+3. Move label to `stage:verify`; run reviewer (`MDT_RUNNER_ROLE=reviewer`); sync CI via GitHub or `POST /api/v1/gates/ci`.
+4. Attempt `stage:review` without evidence → blocked on card; add evidence → `review_entered`.

@@ -1,0 +1,40 @@
+name: Bug report
+description: Something does not do what the documentation says.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problem? Stop and report it privately: https://github.com/mrlfarano/myDevToDos/security/advisories/new
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The release tag, or the commit hash of the default branch you run.
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Paste logs and configuration with secrets removed.
+    validations:
+      required: true
+  - type: textarea
+    id: how-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Install with ...
+        2. Connect repository ...
+        3. Label an issue ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, how myDevToDos is installed (Docker Compose, from source), agent runtime and version, model and sign-in type (API key or subscription).
+    validations:
+      required: false
