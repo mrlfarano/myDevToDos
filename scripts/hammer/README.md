@@ -78,10 +78,10 @@ tail -f ~/dev/work-midnalabs/myDevToDos/logs/com.mydevtodos.control-plane.log
 
 Deploy scripts use `ssh la@192.168.50.3` (or `MDT_DEPLOY_HOST`). If you see **Permission denied (publickey)**, add the deploy machine’s public key to `~/.ssh/authorized_keys` on Hammer for user `la`, then retry `./scripts/hammer/deploy.sh`.
 
-From this repo’s usual WSL deploy host:
+From WSL/Maya, print the line to paste on Hammer:
 
-```text
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB9P4N8FqkSlqN73XH+tdNvijQ3mMfjq/x3Y8AuKEanf me@MAYA
+```bash
+./scripts/hammer/print-authorized-key-line.sh
 ```
 
 ## Funnel troubleshooting
