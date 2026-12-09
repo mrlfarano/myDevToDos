@@ -418,12 +418,16 @@ export function buildApp(options: AppOptions): FastifyInstance {
     if (!runner) return reply.status(401).send({ error: "invalid_token" });
     // A runner gets an installation token only while it is executing a run, never for
     // merely being registered, and the token is narrowed to what that run needs: a
-    // reviewer reads, an implementer writes branches and pull requests.
+    // reviewer reads, an implementer writes branches and pull requests. A run whose
+    // lease ran out is no run of this runner's, before the next sweep marks it.
     const active = storage.db
       .prepare(
-        `SELECT role FROM runs WHERE runner_id = ? AND status = 'running' ORDER BY updated_at DESC LIMIT 1`,
+        `SELECT role FROM runs
+         WHERE runner_id = ? AND status = 'running'
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+         ORDER BY updated_at DESC LIMIT 1`,
       )
-      .get(runner.id) as { role: string | null } | undefined;
+      .get(runner.id, new Date().toISOString()) as { role: string | null } | undefined;
     if (!active) {
       return reply.status(403).send({ error: "no_active_run" });
     }

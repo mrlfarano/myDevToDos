@@ -40,12 +40,20 @@ function reviewerRun(
   status = "succeeded",
 ): string {
   const id = `run-${Math.random().toString(36).slice(2, 10)}`;
+  // The run was assigned the item's candidate head and authorized criteria: a verdict
+  // counts only when it agrees with both.
+  const item = storage.db
+    .prepare(
+      `SELECT p.head_sha AS head, w.delegate_body_sha256 AS criteria
+       FROM work_items w LEFT JOIN pull_requests p ON p.work_item_id = w.id WHERE w.id = ?`,
+    )
+    .get(workItemId) as { head: string | null; criteria: string | null };
   storage.db
     .prepare(
-      `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, created_at, updated_at)
-       VALUES (?, ?, 'verify', ?, 'reviewer', ?, datetime('now'), datetime('now'))`,
+      `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, head_sha, criteria_sha256, created_at, updated_at)
+       VALUES (?, ?, 'verify', ?, 'reviewer', ?, ?, ?, datetime('now'), datetime('now'))`,
     )
-    .run(id, workItemId, `${id}:entry`, status);
+    .run(id, workItemId, `${id}:entry`, status, item.head, item.criteria);
   return id;
 }
 
@@ -479,22 +487,56 @@ describe("ci producer check", () => {
   });
 
   it("counts github-actions ci success", () => {
-    expect(
-      evaluateCiChecks([{ name: "ci", conclusion: "success", app: { slug: "github-actions" } }]),
-    ).toBe("success");
+    process.env.MDT_REQUIRED_CI_CHECKS = "ci";
+    try {
+      expect(
+        evaluateCiChecks([{ name: "ci", conclusion: "success", app: { slug: "github-actions" } }]),
+      ).toBe("success");
+    } finally {
+      delete process.env.MDT_REQUIRED_CI_CHECKS;
+    }
   });
 
-  it("requires every matrix verify job to succeed", () => {
-    const bothOk = [
+  it("is never a success until the required names are configured", () => {
+    // One job that passed proves nothing about the jobs that were never created.
+    const passed = [
       { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
       { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
     ];
-    expect(evaluateCiChecks(bothOk)).toBe("success");
-    const onePending = [
-      { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
-      { name: "verify (24)", conclusion: null, app: { slug: "github-actions" } },
-    ];
-    expect(evaluateCiChecks(onePending)).toBe("pending");
+    delete process.env.MDT_REQUIRED_CI_CHECKS;
+    expect(evaluateCiChecks(passed, { suitesCompleted: true })).toBe("pending");
+    // A job that failed is still a failure, whatever is configured.
+    expect(
+      evaluateCiChecks(
+        [
+          { name: "verify (22)", conclusion: "failure", app: { slug: "github-actions" } },
+          { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
+        ],
+        { suitesCompleted: true },
+      ),
+    ).toBe("failure");
+  });
+
+  it("requires every matrix verify job to succeed", () => {
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify (22),verify (24)";
+    try {
+      const bothOk = [
+        { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+        { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
+      ];
+      expect(evaluateCiChecks(bothOk)).toBe("success");
+      const onePending = [
+        { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+        { name: "verify (24)", conclusion: null, app: { slug: "github-actions" } },
+      ];
+      expect(evaluateCiChecks(onePending)).toBe("pending");
+      // The job that was never created keeps the result pending too, and a failed one
+      // of the required names is a failure even while another is missing.
+      expect(evaluateCiChecks([bothOk[0]])).toBe("pending");
+      expect(evaluateCiChecks([{ ...bothOk[0], conclusion: "failure" }])).toBe("failure");
+    } finally {
+      delete process.env.MDT_REQUIRED_CI_CHECKS;
+    }
   });
 
   it("does not count skipped or neutral ci conclusions (T1.15 acc #4)", () => {

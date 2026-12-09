@@ -191,15 +191,20 @@ export function getReviewerVerdict(
   workItemId: string,
   headSha: string,
 ): ReviewerVerdict | null {
-  // A verdict counts only when the reviewer run it came from succeeded: a run that is
-  // still working, failed or was lost proves nothing, whatever a verdict row says.
+  // A verdict counts only when the reviewer run it came from succeeded on exactly this
+  // commit with exactly this criteria: a run that is still working, failed or was lost
+  // proves nothing, and neither does a row that agrees with neither its run's assigned
+  // head nor its assigned criteria (rows written before assignments were recorded
+  // included).
   const row = storage.db
     .prepare(
       `SELECT v.verdict, v.details, v.submitted_by, v.created_at, v.criteria_sha256, v.run_id
        FROM verdicts v
        JOIN runs r ON r.id = v.run_id
        WHERE v.work_item_id = ? AND v.commit_sha = ? AND v.role = 'reviewer'
-         AND r.status = 'succeeded'`,
+         AND r.status = 'succeeded'
+         AND r.head_sha = v.commit_sha
+         AND r.criteria_sha256 = v.criteria_sha256`,
     )
     .get(workItemId, headSha) as
     | {

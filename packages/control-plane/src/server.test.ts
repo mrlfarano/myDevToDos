@@ -18,6 +18,8 @@ describe("control-plane", () => {
     // Operator routes fail closed without a setup token; the tests configure both.
     process.env.MDT_RUNNER_SETUP_TOKEN = SETUP_TOKEN;
     process.env.MDT_REVIEWER_SETUP_TOKEN = REVIEWER_SETUP_TOKEN;
+    // The names CI must show are configuration; the synthetic CI of these tests has one.
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify";
     delete process.env.MDT_DEV_OPEN_REGISTRATION;
   });
 
@@ -27,6 +29,7 @@ describe("control-plane", () => {
     delete process.env.MDT_DEV_OPEN_REGISTRATION;
     delete process.env.MDT_REVIEWER_SETUP_TOKEN;
     delete process.env.MDT_IMPLEMENTER_SETUP_TOKEN;
+    delete process.env.MDT_REQUIRED_CI_CHECKS;
   });
 
   /** A run result is only accepted from the runner that claimed the run. */
@@ -337,6 +340,45 @@ roles:
         else process.env[name] = value;
       }
     }
+  });
+
+  it("issues no token for a run whose lease has run out", async () => {
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const registered = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: REVIEWER_OPERATOR,
+      payload: { name: "r", token: "secret-runner", runnerRole: "reviewer" },
+    });
+    const runnerId = (registered.json() as { runnerId: string }).runnerId;
+    const setLease = (lease: string | null) =>
+      storage.db
+        .prepare(
+          `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, runner_id, lease_expires_at, created_at, updated_at)
+           VALUES ('run-99', 'github:99', 'verify', 'run-99:entry', 'reviewer', 'running', ?, ?, datetime('now'), datetime('now'))
+           ON CONFLICT(id) DO UPDATE SET lease_expires_at = excluded.lease_expires_at`,
+        )
+        .run(runnerId, lease);
+    const ask = async () =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/github/installation-token",
+        headers: { authorization: "Bearer secret-runner" },
+      });
+    // The run is marked running, but nobody renewed its lease: its runner holds no run.
+    setLease(new Date(Date.now() - 60_000).toISOString());
+    const expired = await ask();
+    expect(expired.statusCode).toBe(403);
+    expect((expired.json() as { error: string }).error).toBe("no_active_run");
+    // A live lease is a run; the control plane then answers about its App (none here).
+    setLease(new Date(Date.now() + 60_000).toISOString());
+    const live = await ask();
+    expect(live.statusCode).toBe(503);
+    expect((live.json() as { error: string }).error).toBe("github_app_not_configured");
+    // A run claimed before leases existed keeps the old rule.
+    setLease(null);
+    expect((await ask()).statusCode).toBe(503);
   });
 
   it("lists and revokes runners with the operator token only", async () => {

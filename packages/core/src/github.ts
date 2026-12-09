@@ -64,9 +64,9 @@ export function getPullRequest(storage: Storage, workItemId: string): PullReques
 /** GitHub Actions matrix jobs appear as "verify (22)" — normalize before matching. */
 /**
  * The check names the operator requires, exactly, from `MDT_REQUIRED_CI_CHECKS`
- * (comma-separated); `null` when the default rule below applies. With an explicit
- * list every named check must be present and successful, and a matrix member or
- * job that was never created keeps the result pending.
+ * (comma-separated); `null` when none are configured, in which case CI is never a
+ * success. With a list every named check must be present and successful, and a
+ * matrix member or job that was never created keeps the result pending.
  */
 export function configuredRequiredCiChecks(): string[] | null {
   const raw = process.env.MDT_REQUIRED_CI_CHECKS?.trim();
@@ -80,6 +80,7 @@ export function configuredRequiredCiChecks(): string[] | null {
 export function isRequiredCiCheckName(name: string): boolean {
   const configured = configuredRequiredCiChecks();
   if (configured) return configured.includes(name);
+  // Without a list only the conventional names are looked at, to see whether one failed.
   const base = name.replace(/\s+\(\d+\)$/, "");
   return base === "ci" || base === "verify";
 }
@@ -102,9 +103,10 @@ export type CiEvaluationOptions = {
   suitesFailed?: boolean;
 };
 /**
- * CI counts only when every required check concluded `success` from GitHub Actions
- * on this commit (T1.15). A failed, skipped or neutral check is a failure: a matrix
- * member that did not run proves nothing. A suite that is not complete keeps the
+ * CI counts only when every required check, named in `MDT_REQUIRED_CI_CHECKS`,
+ * concluded `success` from GitHub Actions on this commit (T1.15). A failed, skipped
+ * or neutral check is a failure: a matrix member that did not run proves nothing.
+ * Without the names nothing is a success, and a suite that is not complete keeps the
  * result pending, so a member that has not been created yet cannot be mistaken for
  * an absent one.
  */
@@ -113,13 +115,9 @@ export function evaluateCiChecks(
   options: CiEvaluationOptions = {},
 ): "success" | "pending" | "failure" {
   const ci = checks.filter((check) => isRequiredCiCheckName(check.name));
-  if (ci.length === 0) return "pending";
-  // An explicitly required check that is not there did not run.
-  const required = configuredRequiredCiChecks();
-  if (required?.some((name) => !ci.some((check) => check.name === name))) return "pending";
+  // What ran and did not pass is a failure, before anything pending is considered.
   // A job outside the required names (a container build, an image smoke) failed.
   if (options.suitesFailed) return "failure";
-  if (options.suitesCompleted === false) return "pending";
   if (ci.some((check) => check.conclusion === "skipped" || check.conclusion === "neutral")) {
     return "failure";
   }
@@ -129,6 +127,13 @@ export function evaluateCiChecks(
   if (ci.some((check) => check.conclusion === "success" && check.app?.slug !== "github-actions")) {
     return "failure";
   }
+  // The required names are configuration (`MDT_REQUIRED_CI_CHECKS`). Until they are
+  // set nothing is a success: a concluded suite proves no job that was never created.
+  const required = configuredRequiredCiChecks();
+  if (!required) return "pending";
+  // An explicitly required check that is not there did not run.
+  if (required.some((name) => !ci.some((check) => check.name === name))) return "pending";
+  if (options.suitesCompleted === false) return "pending";
   if (ci.some((check) => check.conclusion !== "success")) return "pending";
   return "success";
 }

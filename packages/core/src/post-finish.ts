@@ -13,6 +13,7 @@ import {
   listCommitCheckRuns,
   listCommitCheckSuites,
   type PullRequestHead,
+  pullRequestNumberOf,
   readGitHubAppConfigFromEnv,
   servedRepositoryScope,
   TOKEN_PERMISSIONS,
@@ -208,13 +209,18 @@ async function readCiForWorkItem(
   if (!owner || !repo || !pr || !storedHead) return;
   // CI evidence is read only for a candidate that is a pull request of this repository
   // and can be confirmed as open on GitHub. A link to another repository, a number
-  // without a pull request, or a closed pull request gets no evidence at all.
-  if (pr.number === null || !pullRequestInRepo(pr, owner, repo)) {
+  // without a pull request, or a closed pull request gets no evidence at all. The
+  // link and the number on the card must name the same pull request: evidence is
+  // read for the one the card links to, not for a number stored beside it.
+  const linked = pullRequestNumberOf(pr.url, owner, repo);
+  if (linked === null || linked !== pr.number) {
     candidateUnavailable(
       storage,
       workItemId,
       storedHead,
-      "pull request link is not a pull request of this repository",
+      linked === null
+        ? "pull request link is not a pull request of this repository"
+        : `pull request link names #${linked} and the card says #${pr.number}: not one pull request`,
     );
     return;
   }
@@ -292,8 +298,17 @@ async function readCiForWorkItem(
 }
 /** Gate checks are published only for pull requests of the repository being served. */
 export function pullRequestInRepo(pr: { url: string }, owner: string, repo: string): boolean {
-  const host = process.env.GITHUB_HOST ?? "github.com";
-  return pr.url.replace(/^https:\/\//, "").startsWith(`${host}/${owner}/${repo}/pull/`);
+  return pullRequestNumberOf(pr.url, owner, repo) !== null;
+}
+/** Cached CI successes of the items the gate tracks. */
+function cachedGateSuccesses(storage: Storage): { work_item_id: string; head_sha: string }[] {
+  return storage.db
+    .prepare(
+      `SELECT c.work_item_id, c.head_sha FROM gate_ci_cache c
+       JOIN work_items w ON w.id = c.work_item_id
+       WHERE c.status = 'success' AND lower(w.stage_key) IN ('verify', 'review') AND w.archived = 0`,
+    )
+    .all() as { work_item_id: string; head_sha: string }[];
 }
 /** Items the gate still speaks about: waiting in Verify, or in Review where a new push sends them back. */
 export function listGateWorkItemIds(storage: Storage): string[] {
@@ -320,14 +335,21 @@ export async function resyncGateItems(
   const owner = process.env.GITHUB_OWNER;
   const repo = process.env.GITHUB_REPO;
   if (!owner || !repo) return 0;
+  // Nothing can be read this pass. A success nobody can confirm now stops counting
+  // until a read confirms it again, and every item gets the event that says why.
+  const unconfirmed = (reason: string): number => {
+    for (const row of cachedGateSuccesses(storage)) {
+      syncFailure(storage, row.work_item_id, row.head_sha, reason);
+    }
+    return 0;
+  };
   let token: string | null | undefined;
   try {
     token = options.token !== undefined ? options.token : await githubToken();
-  } catch {
-    // Nothing can be read this pass; the next one tries again.
-    return 0;
+  } catch (error) {
+    return unconfirmed(`installation token: ${describe(error)}`);
   }
-  if (!token) return 0;
+  if (!token) return unconfirmed("no GitHub credential is configured on the control plane");
   let synced = 0;
   for (const workItemId of listGateWorkItemIds(storage)) {
     try {

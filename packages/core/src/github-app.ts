@@ -83,16 +83,26 @@ export function servedRepositoryScope(): Pick<InstallationTokenScope, "repositor
 }
 export async function createInstallationAccessToken(
   config: GitHubAppConfig,
-  scope: InstallationTokenScope = {},
+  scope: InstallationTokenScope,
 ): Promise<{ token: string; expiresAt: string }> {
   const jwt = createAppJwt(config);
-  const body: InstallationTokenScope = {};
-  if (scope.permissions && Object.keys(scope.permissions).length > 0) {
-    body.permissions = scope.permissions;
+  // Every token says what it may do and where. A token for every permission, or for
+  // every repository of the installation, is never issued, whatever a caller forgets
+  // to ask for.
+  if (
+    !scope.permissions ||
+    Object.keys(scope.permissions).length === 0 ||
+    !scope.repositories ||
+    scope.repositories.length === 0
+  ) {
+    throw new Error(
+      "installation token scope is required: the permissions of one caller and the repositories it may touch",
+    );
   }
-  if (scope.repositories && scope.repositories.length > 0) {
-    body.repositories = scope.repositories;
-  }
+  const body: InstallationTokenScope = {
+    permissions: scope.permissions,
+    repositories: scope.repositories,
+  };
   const response = await fetch(
     `${API_ROOT}/app/installations/${config.installationId}/access_tokens`,
     {
@@ -101,13 +111,9 @@ export async function createInstallationAccessToken(
         authorization: `Bearer ${jwt}`,
         accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28",
+        "content-type": "application/json",
       },
-      ...(Object.keys(body).length > 0
-        ? {
-            "content-type": "application/json",
-            body: JSON.stringify(body),
-          }
-        : {}),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(30_000),
     },
   );
@@ -238,6 +244,31 @@ export type PullRequestHead = {
   htmlUrl: string;
 };
 /** The pull request as GitHub sees it now; `null` when it no longer exists. */
+/**
+ * The pull request a link names in the served repository, or `null`. The link must be
+ * the web address of one pull request there; another host, another repository or
+ * another kind of page is not a candidate.
+ */
+export function pullRequestNumberOf(url: string, owner: string, repo: string): number | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname !== (process.env.GITHUB_HOST ?? "github.com")
+  ) {
+    return null;
+  }
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/files)?\/?$/.exec(parsed.pathname);
+  if (!match || decodeURIComponent(match[1]) !== owner || decodeURIComponent(match[2]) !== repo) {
+    return null;
+  }
+  const number = Number(match[3]);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
 export async function getPullRequestHead(params: {
   owner: string;
   repo: string;
@@ -259,14 +290,14 @@ export async function getPullRequestHead(params: {
   const body = await readJson<Raw>(response, "pull request read");
   // The answer must be this pull request of this repository: anything else (another
   // number, a link elsewhere, a head without a commit) is not evidence of a candidate.
-  const expectedPrefix = `https://${process.env.GITHUB_HOST ?? "github.com"}/${params.owner}/${params.repo}/pull/${params.number}`;
+  // The link in the answer is held to the same rule as the link on the card.
   if (
     body?.number !== params.number ||
     typeof body.state !== "string" ||
     typeof body.head?.sha !== "string" ||
     body.head.sha.length < 7 ||
     typeof body.html_url !== "string" ||
-    !body.html_url.startsWith(expectedPrefix)
+    pullRequestNumberOf(body.html_url, params.owner, params.repo) !== params.number
   ) {
     throw new Error(
       `pull request read: the answer is not pull request #${params.number} of ${params.owner}/${params.repo}`,

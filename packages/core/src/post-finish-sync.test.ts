@@ -15,6 +15,7 @@ vi.mock("./github-app.js", async (importOriginal) => {
   };
 });
 
+import { recordCiStatus } from "./gates.js";
 import { refreshCiCacheFromChecks } from "./github.js";
 import { resyncGateItems, syncCiForWorkItem } from "./post-finish.js";
 
@@ -40,6 +41,18 @@ function seedPr(
        VALUES (?, ?, ?, ?, 'b', datetime('now'))`,
     )
     .run(id, number, url, sha);
+}
+
+function cacheStatus(
+  storage: ReturnType<typeof openStorage>,
+  workItemId: string,
+  headSha: string,
+): string | undefined {
+  return (
+    storage.db
+      .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`)
+      .get(workItemId, headSha) as { status: string } | undefined
+  )?.status;
 }
 
 const fetchMock = vi.fn();
@@ -85,8 +98,9 @@ describe("syncCiForWorkItem", () => {
     process.env.GITHUB_OWNER = "org";
     process.env.GITHUB_REPO = "repo";
     process.env.GITHUB_TOKEN = "ghp_test";
+    // The names CI must show are configuration; these tests require one check.
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify";
   });
-
   afterEach(() => {
     vi.unstubAllGlobals();
     fetchMock.mockReset();
@@ -96,6 +110,7 @@ describe("syncCiForWorkItem", () => {
     delete process.env.GITHUB_APP_ID;
     delete process.env.GITHUB_APP_PRIVATE_KEY;
     delete process.env.GITHUB_APP_INSTALLATION_ID;
+    delete process.env.MDT_REQUIRED_CI_CHECKS;
     mint.error = null;
   });
 
@@ -136,6 +151,9 @@ describe("syncCiForWorkItem", () => {
          VALUES (?, 4, ?, 'head77abc', 'b', datetime('now'))`,
       )
       .run(workItemId, PR_URL);
+    // This repository's three required jobs, all created and all successful.
+    process.env.MDT_REQUIRED_CI_CHECKS =
+      "verify (22),verify (24),Container images and Compose smoke";
     const calls = routeFetch((url) =>
       url.includes("/pulls/4")
         ? prRead("head77abc")
@@ -144,6 +162,11 @@ describe("syncCiForWorkItem", () => {
               check_runs: [
                 { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
                 { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
+                {
+                  name: "Container images and Compose smoke",
+                  conclusion: "success",
+                  app: { slug: "github-actions" },
+                },
               ],
             }
           : SUITES_DONE,
@@ -404,6 +427,7 @@ describe("syncCiForWorkItem", () => {
       conclusion: "success",
       app: { slug: "github-actions" },
     };
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify (22)";
     routeFetch((url) => {
       if (url.includes("/pulls/4")) return prRead("head97abc");
       if (url.includes("/check-runs")) {
@@ -521,6 +545,67 @@ describe("syncCiForWorkItem", () => {
         { head_sha: "head87new", status: "pending" },
       ]),
     );
+    storage.db.close();
+  });
+
+  it("takes every cached success off the table when the shared token cannot be minted", async () => {
+    const storage = openStorage(":memory:");
+    seedItem(storage, "github:81", "verify");
+    seedItem(storage, "github:82", "review");
+    seedPr(storage, "github:81", PR_URL, "head81abc");
+    seedPr(storage, "github:82", "https://github.com/org/repo/pull/5", "head82abc", 5);
+    for (const [id, head] of [
+      ["github:81", "head81abc"],
+      ["github:82", "head82abc"],
+    ] as const) {
+      recordCiStatus(storage, id, head, "success");
+    }
+    // The App is configured, so the pass mints one shared token before any item.
+    process.env.GITHUB_APP_ID = "123";
+    process.env.GITHUB_APP_PRIVATE_KEY = "not-a-key";
+    process.env.GITHUB_APP_INSTALLATION_ID = "456";
+    delete process.env.GITHUB_TOKEN;
+    mint.error = new Error("installation token failed: HTTP 422");
+    const calls = routeFetch(() => SUITES_DONE);
+
+    expect(await resyncGateItems(storage)).toBe(0);
+
+    expect(calls).toHaveLength(0);
+    expect(cacheStatus(storage, "github:81", "head81abc")).toBe("unknown");
+    expect(cacheStatus(storage, "github:82", "head82abc")).toBe("unknown");
+    for (const id of ["github:81", "github:82"]) {
+      const events = storage.db
+        .prepare(
+          `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,
+        )
+        .all(id) as { payload: string }[];
+      expect(events).toHaveLength(1);
+      expect(events[0].payload).toContain("installation token failed: HTTP 422");
+    }
+    storage.db.close();
+  });
+
+  it("gives no CI evidence when the card's link and its number name different pull requests", async () => {
+    const storage = openStorage(":memory:");
+    seedItem(storage, "github:98", "verify");
+    // The link says pull request 4, the number says 5.
+    seedPr(storage, "github:98", PR_URL, "head98abc", 5);
+    recordCiStatus(storage, "github:98", "head98abc", "success");
+    const calls = routeFetch((url) =>
+      url.includes("/check-runs") ? { check_runs: [] } : SUITES_DONE,
+    );
+
+    await syncCiForWorkItem(storage, "github:98");
+
+    expect(calls).toHaveLength(0);
+    expect(cacheStatus(storage, "github:98", "head98abc")).toBe("failure");
+    const events = storage.db
+      .prepare(
+        `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,
+      )
+      .all("github:98") as { payload: string }[];
+    expect(events).toHaveLength(1);
+    expect(events[0].payload).toContain("names #4 and the card says #5");
     storage.db.close();
   });
 
