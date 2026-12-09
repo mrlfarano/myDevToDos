@@ -25,6 +25,9 @@ export function gitAuthEnv(token?: string | null): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Git hooks of the repository are not run for a push made by the runner. */
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
+
 export async function pushBranchWithToken(params: {
   repoRoot: string;
   branch: string;
@@ -34,7 +37,12 @@ export async function pushBranchWithToken(params: {
 }): Promise<void> {
   await execFileAsync(
     "git",
-    ["push", `https://github.com/${params.owner}/${params.repo}.git`, `HEAD:${params.branch}`],
+    [
+      ...NO_HOOKS,
+      "push",
+      `https://github.com/${params.owner}/${params.repo}.git`,
+      `HEAD:${params.branch}`,
+    ],
     { cwd: params.repoRoot, env: gitAuthEnv(params.token) },
   );
 }
@@ -75,7 +83,7 @@ export async function pushBranchAndOpenDraftPr(params: {
     return { url: pr.url, number: pr.number, headSha: sha, base };
   }
 
-  await execFileAsync("git", ["push", "-u", "origin", params.branch], {
+  await execFileAsync("git", [...NO_HOOKS, "push", "-u", "origin", params.branch], {
     cwd: params.repoRoot,
     env: gitAuthEnv(),
   });

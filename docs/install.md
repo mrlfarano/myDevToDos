@@ -53,6 +53,13 @@ Register a **reviewer** runner with `MDT_RUNNER_ROLE=reviewer` and `MDT_REVIEWER
 
 After `npm run build`, verify the Verify gate locally with `npm run smoke:gate` (T1.15/T1.16 path without GitHub). Bundle: `npm run verify:ph1`. With the API running, `./scripts/ph1-curl-gate-demo.sh` shows a blocked move to Review. For live CI sync, the dogfood workflow job is named **`verify`** (`.github/workflows/ci.yml`); matrix jobs show as `verify (22)` / `verify (24)` on GitHub — the gate normalizes those names when evaluating CI.
 
+### What a runner may do, and what an operator can undo
+
+- A registered runner receives an installation token only while it is executing a run (`POST /api/v1/github/installation-token` answers 403 `no_active_run` otherwise). The token is not scoped by GitHub: during a run the runner can read and write the repository with the App's permissions. The control plane alone publishes gate checks.
+- A runner that restarts with its saved `MDT_RUNNER_TOKEN` resumes its identity. The same token or name with another role is refused (409 `role_mismatch`); a revoked token stays refused (403 `runner_revoked`).
+- Operator routes, all with the control plane's `MDT_RUNNER_SETUP_TOKEN`: `GET /api/v1/runners` (list), `DELETE /api/v1/runners/:runnerId` (revoke; its running runs fail with `runner_revoked`), `POST /api/v1/work-items/:workItemId/archive` (removes a card from the board and from dispatch; the ledger keeps it), `POST /api/v1/github/app-check` (503 `github_app_not_configured`, or 200 with `expiresAt` once the App can mint a token; never returns a token).
+- On Hammer the runner process reads `.env.runner`, written by [`scripts/hammer/render-runner-env.sh`](../scripts/hammer/render-runner-env.sh) from `.env` during each deploy: the runner's own settings, the repository, the model key and the one setup token matching its role. The GitHub App private key, the App installation ID and the other role's token stay with the control plane.
+
 ## Hammer (macOS, bare metal)
 
 Host **Hammer** (`la@192.168.50.3`, macOS) runs the stack without Docker via LaunchAgents. Control plane listens on **9080** (9081 runner) because 8080/8081 are often taken locally. **Tailscale Funnel** publishes HTTPS at **https://hammer-1.tailf3701e.ts.net** for the UI and GitHub App OAuth (run [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) on Hammer after deploy).
@@ -86,7 +93,10 @@ GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL
 | `MDT_REVIEWER_SETUP_TOKEN` | control plane, reviewer runner | none; reviewers cannot register without it |
 | `MDT_DEV_OPEN_REGISTRATION` | control plane | unset; `1` allows implementer registration without a token (development only) |
 | `MDT_RUNNER_LEASE_MS` | control plane | `90000`; a run whose runner misses it is marked failed |
-| `MDT_CI_SYNC_INTERVAL_MS` | control plane | `60000`; how often (ms) CI is re-read from GitHub for items waiting in Verify; `0` turns it off |
+| `MDT_CI_SYNC_INTERVAL_MS` | control plane | `60000`; how often (ms) CI is re-read from GitHub for items in Verify or Review; `0` turns it off. Each pass also reads the pull request head from GitHub: a new head sends the item back to Verify and queues a new reviewer run |
+| `MDT_LEASE_SWEEP_INTERVAL_MS` | control plane | `30000`; how often (ms) runs whose runner stopped sending the lease heartbeat are marked failed (`runner_lost`); `0` turns it off |
+| `MDT_BOARD_TOKEN` | control plane | unset; when set, the read routes (`/api/v1/work-items`, `/api/v1/runs`, `/api/v1/runs/:id/events`, the gate view) need `authorization: Bearer <token>`. The web UI sends no token yet |
+| `MDT_RUNNER_OUTBOX` | runner | temp directory; run results that could not be delivered wait here and are sent before the next claim |
 | `MDT_PR_BASE` | runner | `main`; base branch of the draft pull request |
 | `MDT_MAX_BUDGET_USD` | runner, adapters | `2` per agent process |
 | `MDT_IMPLEMENTER_MAX_TURNS` / `MDT_REVIEWER_MAX_TURNS` | runner | `8` / `16` |

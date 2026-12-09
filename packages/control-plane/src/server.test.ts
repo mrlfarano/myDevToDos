@@ -36,7 +36,8 @@ describe("control-plane", () => {
       headers: { authorization: `Bearer ${token}` },
       payload: {},
     });
-    return (claimed.json() as { assignment: { runId: string } | null }).assignment;
+    return (claimed.json() as { assignment: { runId: string; workItemId?: string } | null })
+      .assignment;
   };
 
   it("returns ok when the database and pipeline are reachable", async () => {
@@ -211,6 +212,18 @@ roles:
         checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
       },
     });
+    // A standalone verdict is accepted only from a reviewer that holds a running
+    // run on the item; posting the issue into Verify queued that run.
+    const refusedWithoutRun = await app.inject({
+      method: "POST",
+      url: "/api/v1/verdicts",
+      headers: { authorization: "Bearer rev-secret" },
+      payload: { workItemId, commitSha: "head88", verdict: "pass" },
+    });
+    expect(refusedWithoutRun.statusCode).toBe(403);
+    expect((refusedWithoutRun.json() as { error: string }).error).toBe("no_reviewer_run");
+    const held = await claimFirstRun("rev-secret");
+    expect(held?.workItemId).toBe(workItemId);
     const verdict = await app.inject({
       method: "POST",
       url: "/api/v1/verdicts",
@@ -238,7 +251,7 @@ roles:
     expect(row?.gate?.allowed).toBe(true);
   });
 
-  it("returns 503 for installation token when the GitHub App is not configured", async () => {
+  it("hands out an installation token only to a runner that is executing a run", async () => {
     const storage = openStorage(":memory:");
     app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
     const register = await app.inject({
@@ -248,12 +261,188 @@ roles:
       payload: { name: "r", token: "secret-runner" },
     });
     expect(register.statusCode).toBe(200);
-    const response = await app.inject({
+    const mint = (headers: Record<string, string>) =>
+      app.inject({ method: "POST", url: "/api/v1/github/installation-token", headers });
+    expect((await mint({})).statusCode).toBe(401);
+    // Registered but idle: no token, whatever the App configuration.
+    const idle = await mint({ authorization: "Bearer secret-runner" });
+    expect(idle.statusCode).toBe(403);
+    expect((idle.json() as { error: string }).error).toBe("no_active_run");
+    // The operator check says whether the App is configured without handing out a token.
+    const check = (headers: Record<string, string>) =>
+      app.inject({ method: "POST", url: "/api/v1/github/app-check", headers });
+    expect((await check({})).statusCode).toBe(401);
+    const unchecked = await check(OPERATOR);
+    expect(unchecked.statusCode).toBe(503);
+    expect((unchecked.json() as { error: string }).error).toBe("github_app_not_configured");
+    expect(JSON.stringify(unchecked.json())).not.toContain("token");
+  });
+
+  it("lists and revokes runners with the operator token only", async () => {
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const registered = await app.inject({
       method: "POST",
-      url: "/api/v1/github/installation-token",
-      headers: { authorization: "Bearer secret-runner" },
+      url: "/api/v1/runners/register",
+      headers: OPERATOR,
+      payload: { name: "smoke", token: "smoke-token", runnerRole: "implementer" },
     });
-    expect(response.statusCode).toBe(503);
+    const runnerId = (registered.json() as { runnerId: string }).runnerId;
+    expect((await app.inject({ method: "GET", url: "/api/v1/runners" })).statusCode).toBe(401);
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/v1/runners",
+          headers: { authorization: "Bearer smoke-token" },
+        })
+      ).statusCode,
+    ).toBe(401);
+    const list = await app.inject({ method: "GET", url: "/api/v1/runners", headers: OPERATOR });
+    expect(list.statusCode).toBe(200);
+    expect(
+      (list.json() as { runners: { id: string; name: string; revoked: boolean }[] }).runners,
+    ).toEqual([expect.objectContaining({ id: runnerId, name: "smoke", revoked: false })]);
+
+    const revoked = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/runners/${runnerId}`,
+      headers: OPERATOR,
+    });
+    expect(revoked.statusCode).toBe(200);
+    expect(
+      (await app.inject({ method: "DELETE", url: "/api/v1/runners/nope", headers: OPERATOR }))
+        .statusCode,
+    ).toBe(404);
+    // A revoked runner cannot authenticate, register again with its old token, or claim work.
+    const heartbeat = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/heartbeat",
+      headers: { authorization: "Bearer smoke-token" },
+      payload: {},
+    });
+    expect(heartbeat.statusCode).toBe(401);
+    const again = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: OPERATOR,
+      payload: { name: "smoke", token: "smoke-token", runnerRole: "implementer" },
+    });
+    expect(again.statusCode).toBe(403);
+    expect((again.json() as { error: string }).error).toBe("runner_revoked");
+  });
+
+  it("resumes a runner that restarts with its saved token and refuses a role change", async () => {
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: OPERATOR,
+      payload: { name: "long-running", token: "stable-token", runnerRole: "implementer" },
+    });
+    const again = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: OPERATOR,
+      payload: { name: "long-running", token: "stable-token", runnerRole: "implementer" },
+    });
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toEqual(first.json());
+    const list = await app.inject({ method: "GET", url: "/api/v1/runners", headers: OPERATOR });
+    expect((list.json() as { runners: unknown[] }).runners).toHaveLength(1);
+    const changed = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: REVIEWER_OPERATOR,
+      payload: { name: "long-running", token: "stable-token", runnerRole: "reviewer" },
+    });
+    expect(changed.statusCode).toBe(409);
+    expect((changed.json() as { error: string }).error).toBe("role_mismatch");
+  });
+
+  it("protects the board reads when MDT_BOARD_TOKEN is set", async () => {
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    process.env.MDT_BOARD_TOKEN = "board-secret";
+    try {
+      for (const url of [
+        "/api/v1/work-items",
+        "/api/v1/runs",
+        "/api/v1/runs/x/events",
+        "/api/v1/work-items/x/gate",
+      ]) {
+        expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+        expect(
+          (
+            await app.inject({
+              method: "GET",
+              url,
+              headers: { authorization: "Bearer board-secret" },
+            })
+          ).statusCode,
+        ).toBe(200);
+      }
+      expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
+    } finally {
+      delete process.env.MDT_BOARD_TOKEN;
+    }
+  });
+
+  it("archives a smoke card so that it leaves the board and stays out of dispatch", async () => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      "version: 0\nstages:\n  - name: Build\n    kind: agent\n    role: implementer\nroles:\n  implementer:\n    runtime: claude-code\n",
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const issue = {
+      host: "github",
+      hostId: "95",
+      title: "PH1 gate smoke",
+      body: "smoke",
+      labels: ["agent:delegate", "stage:build"],
+    };
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
+      payload: issue,
+    });
+    expect((await app.inject({ method: "GET", url: "/api/v1/runs" })).json()).toMatchObject({
+      runs: [expect.objectContaining({ workItemId: "github:95" })],
+    });
+    const archive = "/api/v1/work-items/github:95/archive";
+    expect((await app.inject({ method: "POST", url: archive })).statusCode).toBe(401);
+    expect((await app.inject({ method: "POST", url: archive, headers: OPERATOR })).statusCode).toBe(
+      200,
+    );
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/work-items/github:none/archive",
+          headers: OPERATOR,
+        })
+      ).statusCode,
+    ).toBe(404);
+    expect((await app.inject({ method: "GET", url: "/api/v1/runs" })).json()).toEqual({ runs: [] });
+    expect((await app.inject({ method: "GET", url: "/api/v1/work-items" })).json()).toEqual({
+      items: [],
+    });
+    // A later snapshot neither resurrects the card nor queues a second run.
+    const later = await app.inject({
+      method: "POST",
+      url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
+      payload: issue,
+    });
+    expect((later.json() as { result: { action: string; reason?: string } }).result).toEqual({
+      action: "none",
+      reason: "archived",
+    });
+    const runs = storage.db.prepare(`SELECT COUNT(*) AS n FROM runs`).get() as { n: number };
+    expect(runs.n).toBe(1);
   });
 
   it("stores stream-json events and segment cost on run complete (T1.6)", async () => {
@@ -725,12 +914,50 @@ roles:
     expect(notOwner.statusCode).toBe(403);
     expect((notOwner.json() as { error: string }).error).toBe("run_not_owned");
 
+    // A run that did not finish cannot open or close the gate, whatever verdict it carries.
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
+      payload: {
+        host: "github",
+        hostId: "74",
+        title: "Unfinished",
+        body: "Criteria",
+        labels: ["agent:delegate", "stage:verify"],
+      },
+    });
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, base, updated_at)
+         VALUES ('github:74', 74, 'https://example/pr/74', 'head74000', 'mdt/74', 'main', datetime('now'))`,
+      )
+      .run();
+    const unfinished = await claimFirstRun("rev-verdict");
+    expect(unfinished?.workItemId).toBe("github:74");
+    const refused = await app.inject({
+      method: "POST",
+      url: `/api/v1/runs/${unfinished?.runId ?? ""}/complete`,
+      headers: { authorization: "Bearer rev-verdict" },
+      payload: {
+        status: "failed",
+        verdict: { verdict: "pass", commitSha: "head74000", details: "trust me" },
+      },
+    });
+    expect(refused.statusCode).toBe(200);
+    expect((refused.json() as { verdict?: unknown }).verdict).toBeUndefined();
+    const noVerdict = await app.inject({
+      method: "GET",
+      url: "/api/v1/work-items/github:74/gate",
+    });
+    expect((noVerdict.json() as { verdict?: unknown }).verdict).toBeNull();
+
     const accepted = await app.inject({
       method: "POST",
       url: `/api/v1/runs/${runId}/complete`,
       headers: { authorization: "Bearer rev-verdict" },
       payload: {
-        status: "failed",
+        status: "succeeded",
         events: [
           {
             eventType: "message",

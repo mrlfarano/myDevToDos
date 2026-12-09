@@ -57,11 +57,21 @@ export function buildReviewPrompt(input: ReviewInput): string {
   return lines.join("\n");
 }
 
-const VERDICT_PATTERN = /\bVERDICT:\s*(PASS|FAIL)\b/gi;
+const VERDICT_LINE = /^VERDICT:[ \t]*(PASS|FAIL)[ \t]*$/i;
 
-/** The verdict is the last explicit marker in the reply; no marker means no verdict. */
+/**
+ * The verdict is the last non-blank line of the reply and the only line shaped like a
+ * marker. A marker quoted in prose, an unfinished sentence, or several markers mean
+ * there is no verdict.
+ */
 export function parseVerdict(text: string): "pass" | "fail" | null {
-  const matches = [...text.matchAll(VERDICT_PATTERN)];
-  if (matches.length === 0) return null;
-  return matches[matches.length - 1][1].toUpperCase() === "PASS" ? "pass" : "fail";
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== "");
+  const last = lines[lines.length - 1];
+  if (last === undefined || !VERDICT_LINE.test(last)) return null;
+  const markers = lines.filter((line) => VERDICT_LINE.test(line));
+  if (markers.length !== 1) return null;
+  return /PASS/i.test(last) ? "pass" : "fail";
 }

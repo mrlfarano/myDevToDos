@@ -1,0 +1,12 @@
+.git
+node_modules
+packages/*/node_modules
+packages/*/dist
+data
+logs
+site
+docs
+.env
+.env.*
+github-app.env
+*.pem

@@ -137,4 +137,16 @@ CREATE TABLE IF NOT EXISTS github_app_setup_state (
   expires_at TEXT NOT NULL
 );
 `,
+  `
+ALTER TABLE runs ADD COLUMN result_sha256 TEXT;
+ALTER TABLE verdicts ADD COLUMN criteria_sha256 TEXT;
+ALTER TABLE work_items ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS gate_check_runs (
+  work_item_id TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  check_run_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (work_item_id, head_sha)
+);
+`,
 ];

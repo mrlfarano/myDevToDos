@@ -72,7 +72,9 @@ export async function runClaudeHeadless(
 
   const child = spawn(bin, args, {
     cwd: options.cwd,
-    env: { ...process.env, ...options.env, CI: "1" },
+    // An explicit environment is used as given: the caller has already chosen what the
+    // agent process may see. Spreading the parent environment back in would undo that.
+    env: options.env ? { ...options.env } : { ...process.env, CI: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
 

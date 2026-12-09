@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { RunAssignment } from "@mydevtodos/core";
 import type { HealthStatus } from "@mydevtodos/protocol";
 import { executeRun } from "./execute-run.js";
@@ -13,14 +16,34 @@ const CONTROL_PLANE_URL = (process.env.MDT_CONTROL_PLANE_URL ?? "http://127.0.0.
 );
 const HEARTBEAT_MS = Number(process.env.MDT_HEARTBEAT_MS ?? "5000");
 const RUNNER_NAME = process.env.MDT_RUNNER_NAME ?? "local-runner";
+/** Stable across restarts when set: the runner resumes its registered identity. */
 const RUNNER_TOKEN = process.env.MDT_RUNNER_TOKEN ?? randomUUID();
 const RUNNER_ROLE = process.env.MDT_RUNNER_ROLE ?? "implementer";
 // Reviewer runners register with their own secret: a reviewer verdict opens the Verify gate.
+// An implementer gets the development default only when the control plane was told to
+// accept open registration; otherwise the secret must come from the environment.
 const SETUP_TOKEN =
   RUNNER_ROLE === "reviewer"
     ? (process.env.MDT_REVIEWER_SETUP_TOKEN ?? "")
-    : (process.env.MDT_RUNNER_SETUP_TOKEN ?? "dev-setup-token");
+    : (process.env.MDT_RUNNER_SETUP_TOKEN ??
+      (process.env.MDT_DEV_OPEN_REGISTRATION === "1" ? "dev-setup-token" : ""));
+const SETUP_TOKEN_NAME =
+  RUNNER_ROLE === "reviewer" ? "MDT_REVIEWER_SETUP_TOKEN" : "MDT_RUNNER_SETUP_TOKEN";
 const STUB_RUNS = process.env.MDT_RUNNER_STUB === "1";
+/**
+ * Every run result is written here before its first delivery attempt. A result the
+ * control plane has not accepted stays in the directory and is delivered again on the
+ * next tick, before the runner takes new work.
+ */
+const OUTBOX_DIR = process.env.MDT_RUNNER_OUTBOX ?? join(tmpdir(), "mydevtodos-runner-outbox");
+
+/** A condition the runner cannot recover from by retrying. */
+class FatalRunnerError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FatalRunnerError";
+  }
+}
 
 let lastControlPlaneOk = false;
 let runnerSessionToken: string | null = null;
@@ -29,6 +52,10 @@ let busy = false;
 let claiming = false;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 async function api(
   path: string,
@@ -46,6 +73,15 @@ async function api(
   });
 }
 
+async function errorCode(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.json()) as { error?: unknown };
+    return typeof body.error === "string" ? body.error : null;
+  } catch {
+    return null;
+  }
+}
+
 async function ensureRegistered(): Promise<string> {
   if (runnerSessionToken) return runnerSessionToken;
   const response = await api("/api/v1/runners/register", {
@@ -54,6 +90,22 @@ async function ensureRegistered(): Promise<string> {
     body: { name: RUNNER_NAME, token: RUNNER_TOKEN, runnerRole: RUNNER_ROLE },
   });
   if (!response.ok) {
+    const code = await errorCode(response);
+    if (response.status === 403 && code === "runner_revoked") {
+      throw new FatalRunnerError(
+        "This runner's token was revoked by an operator. Unset MDT_RUNNER_TOKEN so that the runner registers again, or generate a new token.",
+      );
+    }
+    if (response.status === 409 && code === "role_mismatch") {
+      throw new FatalRunnerError(
+        `This runner's saved token belongs to a runner with another role. Unset MDT_RUNNER_TOKEN to register again as ${RUNNER_ROLE}.`,
+      );
+    }
+    if (response.status === 503 || response.status === 401) {
+      throw new FatalRunnerError(
+        `The control plane refused the registration (HTTP ${response.status}${code ? `, ${code}` : ""}). Check ${SETUP_TOKEN_NAME} on the runner and on the control plane, and MDT_RUNNER_ROLE.`,
+      );
+    }
     throw new Error(`runner registration failed: HTTP ${response.status}`);
   }
   runnerSessionToken = RUNNER_TOKEN;
@@ -71,41 +123,141 @@ async function probeControlPlane(): Promise<boolean> {
   }
 }
 
+type Delivery = { final: boolean; status: number | null };
+
+/** One delivery attempt of a run result. */
+async function deliverOnce(
+  runId: string,
+  token: string,
+  body: Record<string, unknown>,
+): Promise<Delivery> {
+  let response: Response | null = null;
+  try {
+    response = await api(`/api/v1/runs/${runId}/complete`, { method: "POST", token, body });
+  } catch {
+    return { final: false, status: null };
+  }
+  if (response.ok || response.status === 409) return { final: true, status: response.status };
+  if (response.status === 429 || response.status >= 500) {
+    return { final: false, status: response.status };
+  }
+  // Any other 4xx is a refusal the control plane will repeat: unknown run, not the
+  // owner, revoked credential. Retrying would only hide the real state.
+  return { final: true, status: response.status };
+}
+
 /**
  * Posts a run result, retrying while the control plane is unreachable or answering 5xx.
- * A 4xx answer is final: the control plane has refused the result.
+ * A final refusal is returned as such.
  */
 async function postRunResult(
   runId: string,
   token: string,
   body: Record<string, unknown>,
   attempts = 8,
-): Promise<Response | null> {
+): Promise<Delivery> {
+  let delivery: Delivery = { final: false, status: null };
   for (let attempt = 0; attempt < attempts; attempt++) {
-    let response: Response | null = null;
-    try {
-      response = await api(`/api/v1/runs/${runId}/complete`, { method: "POST", token, body });
-    } catch {
-      response = null;
-    }
-    if (response && (response.ok || (response.status < 500 && response.status !== 429))) {
-      return response;
-    }
+    delivery = await deliverOnce(runId, token, body);
+    if (delivery.final) return delivery;
     await sleep(Math.min(30_000, 2000 * 2 ** attempt));
   }
-  return null;
+  return delivery;
+}
+
+async function saveToOutbox(runId: string, body: Record<string, unknown>): Promise<string | null> {
+  try {
+    await mkdir(OUTBOX_DIR, { recursive: true, mode: 0o700 });
+    const file = join(OUTBOX_DIR, `${Date.now()}-${runId}.json`);
+    await writeFile(file, JSON.stringify({ runId, body }), { mode: 0o600 });
+    return file;
+  } catch (error) {
+    console.error(`could not write the outbox: ${describe(error)}`);
+    return null;
+  }
+}
+
+/**
+ * Delivers results an earlier tick could not get through, oldest first. Stops at the
+ * first result the control plane still does not take; the caller then takes no new
+ * run, so undelivered results do not pile up behind fresh work.
+ */
+async function replayOutbox(): Promise<void> {
+  let names: string[];
+  try {
+    names = (await readdir(OUTBOX_DIR)).filter((name) => name.endsWith(".json")).sort();
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const file = join(OUTBOX_DIR, name);
+    let runId: string;
+    let body: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(await readFile(file, "utf8")) as {
+        runId?: unknown;
+        body?: unknown;
+      };
+      if (typeof parsed.runId !== "string" || typeof parsed.body !== "object" || !parsed.body) {
+        throw new Error("not a run result");
+      }
+      runId = parsed.runId;
+      body = parsed.body as Record<string, unknown>;
+    } catch (error) {
+      console.error(`outbox entry ${name} is unreadable and was removed: ${describe(error)}`);
+      await rm(file, { force: true });
+      continue;
+    }
+    const delivery = await deliverOnce(runId, RUNNER_TOKEN, body);
+    if (delivery.final) {
+      await rm(file, { force: true });
+      console.log(`delivered a stored result for run ${runId} (HTTP ${delivery.status})`);
+      continue;
+    }
+    console.error(
+      `a stored result for run ${runId} is still undelivered (HTTP ${delivery.status})`,
+    );
+    throw new OutboxUndeliveredError();
+  }
+}
+
+class OutboxUndeliveredError extends Error {
+  constructor() {
+    super("outbox not drained");
+    this.name = "OutboxUndeliveredError";
+  }
+}
+
+async function deliverResult(
+  runId: string,
+  token: string,
+  body: Record<string, unknown>,
+): Promise<void> {
+  const file = await saveToOutbox(runId, body);
+  const delivery = await postRunResult(runId, token, body);
+  if (delivery.final) {
+    if (file) await rm(file, { force: true }).catch(() => undefined);
+    if (delivery.status !== 200) {
+      console.warn(`run complete for ${runId} answered HTTP ${delivery.status} (final)`);
+    }
+    return;
+  }
+  console.error(
+    `run complete for ${runId} not accepted (HTTP ${delivery.status}); the result stays in the outbox for redelivery${file ? `: ${file}` : ""}`,
+  );
 }
 
 async function runAssignment(assignment: RunAssignment, token: string): Promise<void> {
   if (STUB_RUNS) {
-    await postRunResult(assignment.runId, token, { status: "succeeded" });
+    await deliverResult(assignment.runId, token, { status: "succeeded" });
     return;
   }
   console.log(`runner starting run ${assignment.runId} (${assignment.stageKey})`);
   try {
     const result = await executeRun(assignment, token);
-    const response = await postRunResult(assignment.runId, token, {
+    await deliverResult(assignment.runId, token, {
       status: result.status,
+      blockedReason: result.blockedReason,
       sessionId: result.sessionId,
       totalCostUsd: result.totalCostUsd,
       headSha: result.headSha,
@@ -115,16 +267,13 @@ async function runAssignment(assignment: RunAssignment, token: string): Promise<
       pullRequest: result.pullRequest,
       verdict: result.verdict,
     });
-    if (!response?.ok) {
-      console.error(`run complete not accepted for ${assignment.runId}: HTTP ${response?.status}`);
-    }
     console.log(`runner completed run ${assignment.runId}: ${result.status}`);
   } catch (error) {
     console.error(error);
-    const response = await postRunResult(assignment.runId, token, { status: "failed" });
-    if (!response?.ok) {
-      console.error(`run failure not recorded for ${assignment.runId}: HTTP ${response?.status}`);
-    }
+    await deliverResult(assignment.runId, token, {
+      status: "failed",
+      blockedReason: "runner_error",
+    });
   }
 }
 
@@ -137,9 +286,7 @@ async function leaseOnce(): Promise<void> {
       console.error(`lease heartbeat failed: HTTP ${response.status}`);
     }
   } catch (error) {
-    console.error(
-      `lease heartbeat failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    console.error(`lease heartbeat failed: ${describe(error)}`);
   }
 }
 
@@ -150,6 +297,13 @@ async function claimOnce(): Promise<void> {
     lastControlPlaneOk = await probeControlPlane();
     if (!lastControlPlaneOk) return;
     const token = await ensureRegistered();
+    await replayOutbox().catch((error: unknown) => {
+      if (!(error instanceof OutboxUndeliveredError)) console.error(describe(error));
+      // Results are still waiting: take no new run until they are through.
+      lastControlPlaneOk = false;
+      return;
+    });
+    if (!lastControlPlaneOk) return;
     const response = await api("/api/v1/runners/heartbeat", { method: "POST", token });
     if (!response.ok) {
       console.error(`heartbeat failed: HTTP ${response.status}`);
@@ -165,7 +319,8 @@ async function claimOnce(): Promise<void> {
         busy = false;
       });
   } catch (error) {
-    console.error(`claim failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof FatalRunnerError) throw error;
+    console.error(`claim failed: ${describe(error)}`);
   } finally {
     claiming = false;
   }

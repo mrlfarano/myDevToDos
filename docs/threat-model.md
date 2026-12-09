@@ -43,6 +43,14 @@ myDevToDos control plane and runner on a maintainer-controlled host, connected t
 | T15 | The agent process inherits the control plane's secrets (App private key, setup tokens) through its environment | Medium / Critical | The agent environment is built from an allowlist (`buildAgentEnv`), so `GITHUB_APP_PRIVATE_KEY`, `MDT_*_SETUP_TOKEN` and `GITHUB_TOKEN` are not passed; only the model key and CLI configuration are. On Hammer without a container the agent can still read files on the host: residual risk below | T1.17, T1.11 |
 | T16 | Someone replays or forges the manifest callback to make the control plane convert their App code | Low / High | The callback only converts when the `state` matches the one `scripts/setup-github-app.sh` recorded on the control plane; single use, one hour; without auto-convert the callback prints the code only | T1.8 |
 | T17 | A reviewer run or a sandbox escape spends without limit | Medium / High | `--max-budget-usd` on every agent process (default 2 USD, `MDT_MAX_BUDGET_USD`); turn caps (`MDT_IMPLEMENTER_MAX_TURNS` 8, `MDT_REVIEWER_MAX_TURNS` 16) | T1.6 |
+| T18 | The adapter re-adds the parent environment after the runner filtered it, so the App key reaches the agent after all | Medium / Critical | An explicit child environment is used as given (no merge with the parent); reviewer and implementer both get the allowlisted environment; on Hammer the runner process itself reads `.env.runner` without the App key | `run-env.test.ts`, `review.test.ts`, `render-runner-env.sh` |
+| T19 | An idle or smoke runner holds a reusable identity and can mint installation tokens at will | Medium / High | Installation token only for a runner executing a run (403 `no_active_run`); check publication only by the control plane; smoke identities are random, revoked at the end of each smoke and revocable with `DELETE /api/v1/runners/:id` | "hands out an installation token only to a runner that is executing a run", "lists and revokes runners…" |
+| T20 | An agent edits the issue text after authorization, or criteria change after a PASS, and the old verdict still opens the gate | Medium / High | A claim re-checks the authorized hash and the stage (`authorization_revoked`, `authorization_stale`, `item_left_stage`); a verdict is bound to the criteria hash it judged and counts only while the hash is current | `runner-lease.test.ts`, "does not open the gate with a verdict that judged older criteria" |
+| T21 | A quoted or unfinished sentence in the reviewer reply counts as PASS, or a crashed reviewer session still sends PASS | Medium / Critical | Verdict only from a session that finished successfully; its last non-blank line must be exactly `VERDICT: PASS` or `VERDICT: FAIL` and the only such line; the control plane refuses a verdict when the run did not succeed | `review.test.ts`, "records the explicit verdict sent with a reviewer run result…" |
+| T22 | One matrix member passes while its peer is skipped, neutral or never created | Medium / High | Skipped and neutral are failures; the check suites of the head must be completed before CI counts as success; check runs are read on every page | `gates.test.ts`, `post-finish-sync.test.ts` |
+| T23 | A new push after a success is not seen, so an outdated CI result opens the gate | Medium / High | Every sync reads the pull request head from GitHub; a new head moves the item back to Verify and queues a new reviewer run | "sends an item in Review back to Verify…" |
+| T24 | A run is delivered twice, overwritten after it was marked lost, or lost when delivery fails | Medium / Medium | Completion is one transaction with a result fingerprint (identical replay 200 `duplicate`, anything else 409 `run_already_finished`); the runner keeps undelivered results in an outbox; lost runs are expired on a control-plane timer | `finish-run.test.ts`, `bootstrap.test.ts` |
+| T25 | The runner cleans up a directory it does not own, or throws away the agent's work when publishing fails | Medium / High | Only worktree parents with the project's name pattern and a dead owner process are swept; kept workspaces are never removed; a publish failure keeps the worktree and records its path | `review.test.ts` (sweep, keep) |
 
 ## Enforcement matrix
 
@@ -61,6 +69,11 @@ What the code enforces today (checked by tests in `packages/control-plane/src/se
 | Token in git remote URL | not present (header through `GIT_CONFIG_*`) | "keeps the installation token out of the remote URL…" |
 | Secrets in the agent environment | not present (allowlist) | "passes only the allowlisted variables…" |
 | Runner stops heartbeating | run marked `failed` after the lease | `runner-lease.test.ts` |
+| Same run result delivered twice | stored once; second delivery 200 `duplicate` | `finish-run.test.ts` |
+| Verdict on a failed reviewer run | refused, `verdict.refused` event | "records the explicit verdict…" |
+| CI read fails on GitHub | cached state kept, `ci.sync_failed` event | "keeps the cached CI status…" |
+| Caller-supplied CI with the App configured | 409 `ci_ingest_disabled` | "stops taking CI evidence from a caller…" |
+| Container images | built on every pull request; Compose smoke checks both services | CI job `images` |
 
 ## Residual risk
 
@@ -72,7 +85,9 @@ Known open points as of Dec 9, 2026:
 - **No egress proxy** (T3.2b): the sandbox setting for network is not applied on Hammer; WebFetch and WebSearch are denied at the CLI layer only.
 - **Public read-only board.** Issue titles and bodies are public on GitHub anyway; run transcripts are published on the public URL. Transcripts are redacted for token patterns; anything else an agent prints is visible. Switch to tailnet-only with `MDT_PUBLIC_MODE=tailnet scripts/hammer/tailscale-funnel.sh` if that is not acceptable.
 - **The callback converter runs `gh` on the host** with the maintainer's login when `MDT_GITHUB_APP_AUTO_CONVERT=1`; the `state` check limits this to registrations started on the host.
-- **Evidence for CI comes from a trusted caller** (`/api/v1/gates/ci`, operator token) until T5.4 reads check runs through the App; the gate trusts the producer slug `github-actions`.
+- **Evidence for CI comes from a trusted caller** (`/api/v1/gates/ci`, operator token) only on an instance without the GitHub App; with the App the route answers 409 and the control plane reads check runs itself (webhooks follow in T5.4).
+- **Installation tokens are not scoped by GitHub.** A runner executing a run can read and write the repository with every permission of the App (contents, pull requests, checks). A second App with fewer permissions for runners is the follow-up; until then the token lasts one hour and is never shown on the board.
+- **The host user is the boundary on Hammer.** The agent runs as the same Unix user as the control plane; `.env` is mode 0600 for that user, so a shell command in an agent run can still read it. `.env.runner` removes the key from the agent's environment, not from the file system. T3.2a (container) closes this.
 
 ## Approvals (T0.6 acceptance #2)
 

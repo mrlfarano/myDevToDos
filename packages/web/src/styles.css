@@ -54,6 +54,14 @@ dt {
   color: #f87171;
 }
 
+.verdict-pass {
+  color: #4ade80;
+}
+
+.verdict-fail {
+  color: #f87171;
+}
+
 .footer {
   margin-top: 2rem;
   font-size: 0.9rem;

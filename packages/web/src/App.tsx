@@ -17,6 +17,13 @@ type WorkItem = {
   gate?: GateState;
   pullRequest?: { url: string; headSha: string | null; number: number | null } | null;
   ciChecks?: { name: string; conclusion: string | null; app?: { slug?: string } | null }[];
+  // Independent reviewer verdict for the pull request head; `current` is false when
+  // the acceptance criteria changed after the verdict was given.
+  verdict?: {
+    verdict: "pass" | "fail";
+    details: string | null;
+    current: boolean;
+  } | null;
 };
 
 type Run = {
@@ -85,6 +92,12 @@ export function App() {
                 <div>
                   <a href={item.pullRequest.url}>Draft PR</a>
                   {item.pullRequest.headSha ? ` @ ${item.pullRequest.headSha.slice(0, 7)}` : ""}
+                </div>
+              )}
+              {item.verdict && (
+                <div className={item.verdict.verdict === "pass" ? "verdict-pass" : "verdict-fail"}>
+                  Reviewer verdict: {item.verdict.verdict.toUpperCase()}
+                  {!item.verdict.current && " (judged older criteria; a new review is needed)"}
                 </div>
               )}
               {item.ciChecks && item.ciChecks.length > 0 && (

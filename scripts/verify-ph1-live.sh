@@ -1,55 +1,58 @@
 #!/usr/bin/env bash
-# Optional live control-plane checks (Hammer or Coolify URL). Skips with exit 0 unless
-# MDT_CONTROL_PLANE_URL and both setup tokens are set. EXPECT_INSTALLATION_TOKEN=200
-# additionally requires a configured GitHub App.
+# Live checks of a deployed control plane: health, the gate flow (T1.15), runner
+# registration, and that the installation-token route refuses an idle runner and the
+# GitHub App check answers for the operator.
+#
+# Needs:   MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN, MDT_REVIEWER_SETUP_TOKEN
+# Optional: EXPECT_INSTALLATION_TOKEN (403 without a GitHub App, 200 with one)
+#   MDT_SMOKE_LIVE_CI=1 (see ph1-gate-api-smoke-remote.sh), MDT_SMOKE_CI_WAIT
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE="${MDT_CONTROL_PLANE_URL:-}"
 SETUP="${MDT_RUNNER_SETUP_TOKEN:-}"
-REV_SETUP="${MDT_REVIEWER_SETUP_TOKEN:-}"
-if [ -z "$BASE" ] || [ -z "$SETUP" ] || [ -z "$REV_SETUP" ]; then
-  echo "verify-ph1-live: skip (set MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN and MDT_REVIEWER_SETUP_TOKEN)" >&2
+EXPECT="${EXPECT_INSTALLATION_TOKEN:-403}"
+if [[ -z "$BASE" || -z "$SETUP" || -z "${MDT_REVIEWER_SETUP_TOKEN:-}" ]]; then
+  echo "verify-ph1-live: skipped (set MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN and MDT_REVIEWER_SETUP_TOKEN to run)"
   exit 0
 fi
-curl -fsS "${BASE%/}/health" >/dev/null
-# The gate smoke posts CI itself. A control plane with a GitHub App answers 409
-# there (it reads CI from GitHub), so the smoke is repeated against a real commit:
-# the HEAD of this checkout, which must then have CI.
-set +e
+BASE="${BASE%/}"
+
+code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/health")"
+[[ "$code" == "200" ]] || { echo "health answered ${code}" >&2; exit 1; }
+
 "$ROOT/scripts/ph1-gate-api-smoke-remote.sh"
-smoke_rc=$?
-set -e
-if [ "$smoke_rc" -eq 3 ]; then
-  MDT_SMOKE_LIVE_CI=1 MDT_REPO_ROOT="${MDT_REPO_ROOT:-$ROOT}" \
-    "$ROOT/scripts/ph1-gate-api-smoke-remote.sh"
-elif [ "$smoke_rc" -ne 0 ]; then
-  exit "$smoke_rc"
+smoke=$?
+if [ "$smoke" = "3" ]; then
+  echo "verify-ph1-live: the control plane reads CI from GitHub; repeating the smoke against a real commit"
+  MDT_SMOKE_LIVE_CI=1 MDT_REPO_ROOT="${MDT_REPO_ROOT:-$ROOT}" "$ROOT/scripts/ph1-gate-api-smoke-remote.sh"
+elif [ "$smoke" != "0" ]; then
+  exit "$smoke"
 fi
-RUN_TOKEN="verify-ph1-live-$(date +%s)"
-curl -fsS -X POST "${BASE%/}/api/v1/runners/register" \
-  -H "authorization: Bearer $SETUP" \
-  -H 'content-type: application/json' \
-  -d "{\"name\":\"verify-ph1-live\",\"token\":\"$RUN_TOKEN\"}" >/dev/null
-EXPECT="${EXPECT_INSTALLATION_TOKEN:-503}"
-CODE=$(curl -sS -o /tmp/verify-ph1-inst.json -w '%{http_code}' \
-  -X POST "${BASE%/}/api/v1/github/installation-token" \
-  -H "authorization: Bearer $RUN_TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"repo":"mrlfarano/myDevToDos"}')
-if [ "$CODE" != "$EXPECT" ]; then
-  echo "installation-token: expected $EXPECT got $CODE: $(cat /tmp/verify-ph1-inst.json)" >&2
-  exit 1
-fi
+
+# Registration works with the setup token. The identity is random and revoked at the end.
+TOKEN="$(openssl rand -hex 32)"
+RUNNER_ID="$(curl -fsS -X POST "${BASE}/api/v1/runners/register" -H 'content-type: application/json' \
+  -H "authorization: Bearer ${SETUP}" \
+  -d "{\"name\":\"verify-ph1-live\",\"token\":\"${TOKEN}\",\"runnerRole\":\"implementer\"}" | jq -r .runnerId)"
+cleanup() {
+  curl -s -o /dev/null -X DELETE "${BASE}/api/v1/runners/${RUNNER_ID}" -H "authorization: Bearer ${SETUP}" || true
+}
+trap cleanup EXIT
+
+# An idle runner never receives an installation token; the response body is not kept.
+code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/v1/github/installation-token" \
+  -H "authorization: Bearer ${TOKEN}")"
+[[ "$code" == "403" ]] || { echo "installation token for an idle runner answered ${code}, expected 403" >&2; exit 1; }
+
+# The operator check tells whether the GitHub App is configured, without a token value.
+body="$(curl -s -w '\n%{http_code}' -X POST "${BASE}/api/v1/github/app-check" -H "authorization: Bearer ${SETUP}")"
+code="$(printf '%s' "$body" | tail -n1)"
 if [ "$EXPECT" = "200" ]; then
-  grep -q '"token"' /tmp/verify-ph1-inst.json || {
-    echo "installation-token: 200 without a token" >&2
-    exit 1
-  }
+  [[ "$code" == "200" ]] || { echo "github app-check answered ${code}, expected 200: $(printf '%s' "$body" | head -n1)" >&2; exit 1; }
+  printf '%s' "$body" | head -n1 | grep -q '"expiresAt"' || { echo "app-check without expiresAt" >&2; exit 1; }
 else
-  grep -q 'github_app_not_configured' /tmp/verify-ph1-inst.json || {
-    echo "installation-token: $CODE for a reason other than github_app_not_configured: $(cat /tmp/verify-ph1-inst.json)" >&2
-    exit 1
-  }
+  [[ "$code" == "503" ]] || { echo "github app-check answered ${code}, expected 503 without a GitHub App" >&2; exit 1; }
 fi
-rm -f /tmp/verify-ph1-inst.json
-echo "verify-ph1-live: ok (installation token path answered $CODE)"
+
+echo "verify-ph1-live: ok (gate flow, registration, idle runner refused, app-check answered ${code})"

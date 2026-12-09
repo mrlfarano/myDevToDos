@@ -16,6 +16,7 @@ export type WorkItemRow = {
   stageKey: string | null;
   delegateBodySha256: string | null;
   authorizationStale: boolean;
+  archived: boolean;
   updatedAt: string;
 };
 
@@ -64,6 +65,7 @@ function mapWorkItem(row: Record<string, unknown>): WorkItemRow {
     stageKey: (row.stage_key as string | null) ?? null,
     delegateBodySha256: (row.delegate_body_sha256 as string | null) ?? null,
     authorizationStale: (row.authorization_stale as number) === 1,
+    archived: (row.archived as number) === 1,
     updatedAt: row.updated_at as string,
   };
 }
@@ -87,7 +89,7 @@ export function getWorkItem(storage: Storage, id: string): WorkItemRow | null {
   const row = storage.db
     .prepare(
       `SELECT id, host, host_id, title, body, body_sha256, stage_key,
-              delegate_body_sha256, authorization_stale, updated_at
+              delegate_body_sha256, authorization_stale, archived, updated_at
        FROM work_items WHERE id = ?`,
     )
     .get(id) as Record<string, unknown> | undefined;
@@ -98,11 +100,24 @@ export function listWorkItems(storage: Storage): WorkItemRow[] {
   const rows = storage.db
     .prepare(
       `SELECT id, host, host_id, title, body, body_sha256, stage_key,
-              delegate_body_sha256, authorization_stale, updated_at
-       FROM work_items ORDER BY updated_at DESC`,
+              delegate_body_sha256, authorization_stale, archived, updated_at
+       FROM work_items WHERE archived = 0 ORDER BY updated_at DESC`,
     )
     .all() as Record<string, unknown>[];
   return rows.map(mapWorkItem);
+}
+
+/**
+ * Hides an item from the board and from dispatch. Used for smoke-test cards; the ledger
+ * keeps every event (T1.2) and later snapshots of the issue do not bring it back.
+ */
+export function archiveWorkItem(storage: Storage, id: string): boolean {
+  if (!getWorkItem(storage, id)) return false;
+  storage.db
+    .prepare(`UPDATE work_items SET archived = 1, updated_at = ? WHERE id = ?`)
+    .run(nowIso(), id);
+  appendEvent(storage, id, "work_item.archived", { archivedAt: nowIso() });
+  return true;
 }
 
 export function getRunByStageEntry(storage: Storage, stageEntryKey: string): RunRow | null {
@@ -119,9 +134,10 @@ export function getRunByStageEntry(storage: Storage, stageEntryKey: string): Run
 export function listRuns(storage: Storage): RunRow[] {
   const rows = storage.db
     .prepare(
-      `SELECT id, work_item_id, stage_key, stage_entry_key, role, status, runner_id,
-              blocked_reason, created_at, updated_at
-       FROM runs ORDER BY created_at DESC`,
+      `SELECT r.id, r.work_item_id, r.stage_key, r.stage_entry_key, r.role, r.status, r.runner_id,
+              r.blocked_reason, r.created_at, r.updated_at
+       FROM runs r JOIN work_items w ON w.id = r.work_item_id
+       WHERE w.archived = 0 ORDER BY r.created_at DESC`,
     )
     .all() as Record<string, string | null>[];
   return rows.map(mapRun);
@@ -141,6 +157,16 @@ function upsertWorkItem(
   const bodySha = sha256(snapshot.body);
   let stageKey = currentStageKeyFromLabels(snapshot.labels);
   const existing = getWorkItem(storage, id);
+  if (existing?.archived) {
+    // Archived items (smoke cards) stay as they are: no stage change, no dispatch.
+    return {
+      row: existing,
+      stageChanged: false,
+      previousStage: existing.stageKey,
+      gateBlockedReview: null,
+      enteredReview: false,
+    };
+  }
   const previousStage = existing?.stageKey ?? null;
   let gateBlockedReview: string[] | null = null;
   if (stageKey && stageKey.toLowerCase() === "review" && previousStage !== stageKey) {
@@ -231,6 +257,7 @@ export function ingestIssueSnapshot(
   if (gateBlockedReview) {
     return { action: "gate_blocked", reason: "gate_blocked", missing: gateBlockedReview };
   }
+  if (row.archived) return { action: "none", reason: "archived" };
   if (enteredReview) {
     return { action: "review_entered", workItemId: row.id, previousStage };
   }

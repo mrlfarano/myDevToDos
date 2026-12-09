@@ -10,11 +10,17 @@ MODE="${MDT_DEPLOY_MODE:-git}"
 
 if [ "$MODE" = "rsync" ]; then
   echo "Rsync mode: $ROOT -> $HOST:$DEST"
+  # Host state (environment files with secrets, the database, logs) is never synced
+  # over or deleted: rsync --delete would remove it on the host.
   rsync -az --delete \
     --exclude node_modules \
     --exclude .git \
     --exclude data \
-    --exclude .env \
+    --exclude logs \
+    --exclude '.env' \
+    --exclude '.env.*' \
+    --exclude github-app.env \
+    --exclude '*.pem' \
     "$ROOT/" "$HOST:$DEST/"
 elif [ "$MODE" = "git" ]; then
   echo "Git mode: $REPO_URL ($BRANCH) -> $HOST:$DEST"
@@ -28,12 +34,20 @@ mkdir -p "$PARENT"
 if [ -d "$DEST" ] && [ ! -d "$DEST/.git" ]; then
   echo "Migrating non-git deploy at $DEST to git clone"
   BK="$(mktemp -d)"
-  [ -f "$DEST/.env" ] && cp "$DEST/.env" "$BK/.env"
-  [ -d "$DEST/data" ] && cp -R "$DEST/data" "$BK/data"
+  for f in .env .env.runner github-app.env; do
+    [ -f "$DEST/$f" ] && cp "$DEST/$f" "$BK/$f"
+  done
+  for d in data logs; do
+    [ -d "$DEST/$d" ] && cp -R "$DEST/$d" "$BK/$d"
+  done
   rm -rf "$DEST"
   git clone --branch "$BRANCH" -- "$REPO_URL" "$DEST"
-  [ -f "$BK/.env" ] && cp "$BK/.env" "$DEST/.env"
-  [ -d "$BK/data" ] && mkdir -p "$DEST" && cp -R "$BK/data" "$DEST/data"
+  for f in .env .env.runner github-app.env; do
+    [ -f "$BK/$f" ] && cp "$BK/$f" "$DEST/$f" && chmod 600 "$DEST/$f"
+  done
+  for d in data logs; do
+    [ -d "$BK/$d" ] && mkdir -p "$DEST/$d" && cp -R "$BK/$d/." "$DEST/$d/"
+  done
   rm -rf "$BK"
 fi
 if [ -d "$DEST/.git" ]; then
@@ -41,8 +55,19 @@ if [ -d "$DEST/.git" ]; then
   git fetch origin
   git checkout "$BRANCH"
   if ! git pull --ff-only origin "$BRANCH"; then
-    echo "Resetting $DEST to origin/$BRANCH (local commits discarded)"
-    git reset --hard "origin/$BRANCH"
+    # Local commits or edits on the host are work somebody may need. They are kept;
+    # the operator decides. MDT_DEPLOY_FORCE=1 discards them (tracked files only;
+    # .env* and data/ are untracked and stay either way).
+    if [ "${MDT_DEPLOY_FORCE:-0}" = "1" ]; then
+      echo "MDT_DEPLOY_FORCE=1: resetting $DEST to origin/$BRANCH (local commits discarded)"
+      git reset --hard "origin/$BRANCH"
+      git clean -fdq -e .env -e '.env.*' -e github-app.env -e data -e logs
+    else
+      echo "$DEST has local commits that are not on origin/$BRANCH." >&2
+      echo "Deploy stopped. Push or move them aside, or rerun with MDT_DEPLOY_FORCE=1." >&2
+      git --no-pager log --oneline "origin/$BRANCH..HEAD" >&2 || true
+      exit 1
+    fi
   fi
 elif [ ! -e "$DEST" ]; then
   git clone --branch "$BRANCH" -- "$REPO_URL" "$DEST"
@@ -98,6 +123,9 @@ ENV
 fi
 # .env holds the runner setup token and the App private key: readable by the owner only.
 chmod 600 "$DEST/.env"
+# The runner process gets its own file with an allowlist of variables (no App key, no
+# operator token, only the setup token of its role).
+"$DEST/scripts/hammer/render-runner-env.sh"
 # shellcheck disable=SC1091
 set -a && source "$DEST/.env" && set +a
 LAUNCH_DIR="$HOME/Library/LaunchAgents"
@@ -108,6 +136,7 @@ done
 write_plist() {
   local label=$1
   local program=$2
+  local envfile="${3:-.env}"
   local outfile="$LAUNCH_DIR/$label.plist"
   cat >"$outfile" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -120,7 +149,7 @@ write_plist() {
   <array>
     <string>/bin/bash</string>
     <string>-lc</string>
-    <string>export NVM_DIR="$HOME/.nvm"; if [ -s "\$NVM_DIR/nvm.sh" ]; then . "\$NVM_DIR/nvm.sh"; nvm use 24 2>/dev/null || nvm use default; elif [ -x /opt/homebrew/opt/node@24/bin/node ]; then export PATH="/opt/homebrew/opt/node@24/bin:\$PATH"; fi; set -a; source "$DEST/.env"; set +a; exec $program</string>
+    <string>export NVM_DIR="$HOME/.nvm"; if [ -s "\$NVM_DIR/nvm.sh" ]; then . "\$NVM_DIR/nvm.sh"; nvm use 24 2>/dev/null || nvm use default; elif [ -x /opt/homebrew/opt/node@24/bin/node ]; then export PATH="/opt/homebrew/opt/node@24/bin:\$PATH"; fi; set -a; source "$DEST/$envfile"; set +a; exec $program</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -134,7 +163,7 @@ PLIST
   launchctl kickstart -k "gui/$(id -u)/$label"
 }
 write_plist com.mydevtodos.control-plane "node $DEST/packages/control-plane/dist/server.js"
-write_plist com.mydevtodos.runner "node $DEST/packages/runner/dist/runner.js"
+write_plist com.mydevtodos.runner "node $DEST/packages/runner/dist/runner.js" .env.runner
 FUNNEL_PLIST="$LAUNCH_DIR/com.mydevtodos.funnel.plist"
 cat >"$FUNNEL_PLIST" <<FUNPLIST
 <?xml version="1.0" encoding="UTF-8"?>

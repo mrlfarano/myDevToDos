@@ -1,13 +1,14 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { commitAgentChanges } from "./agent-commit.js";
 import { buildAgentEnv } from "./execute-run.js";
 import { gitAuthEnv, prBaseBranch } from "./github-publish.js";
 import { buildReviewPrompt, parseVerdict } from "./review-prompt.js";
-import { createRunWorkspace, sweepStaleWorkspaces } from "./workspace.js";
+import { createRunWorkspace, keepWorkspace, sweepStaleWorkspaces } from "./workspace.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -20,16 +21,25 @@ const candidate = {
 };
 
 describe("reviewer verdict marker", () => {
-  it("reads the last explicit marker and ignores prose", () => {
+  it("reads a single marker line that ends the reply", () => {
+    expect(parseVerdict("Checked criterion 1.\nVERDICT: PASS")).toBe("pass");
     expect(parseVerdict("Checked criterion 1.\nverdict: pass")).toBe("pass");
     expect(parseVerdict("VERDICT: FAIL")).toBe("fail");
-    expect(parseVerdict("I would not say VERDICT: PASS here.\nFinal: VERDICT: FAIL")).toBe("fail");
+    expect(parseVerdict("Criterion 2 is not met.\nVERDICT: FAIL \n")).toBe("fail");
   });
 
   it("gives no verdict without a marker, so the gate stays closed", () => {
     expect(parseVerdict("Looks good to me. PASS")).toBeNull();
     expect(parseVerdict("The word VERDICT alone is not a verdict.")).toBeNull();
     expect(parseVerdict("")).toBeNull();
+  });
+
+  it("does not read a quoted, repeated or unfinished line as a verdict", () => {
+    expect(parseVerdict('The template says "VERDICT: PASS" at the end.')).toBeNull();
+    expect(parseVerdict("VERDICT: PASS\nOn second thought, criterion 3 fails.")).toBeNull();
+    expect(parseVerdict("VERDICT: PASS\nVERDICT: FAIL")).toBeNull();
+    expect(parseVerdict("VERDICT: PASS, with one remark")).toBeNull();
+    expect(parseVerdict("I would not say VERDICT: PASS here.\nFinal: VERDICT: FAIL")).toBeNull();
   });
 });
 
@@ -128,58 +138,133 @@ describe("git authentication", () => {
   });
 });
 
+const roots: string[] = [];
+
+async function makeRepo(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "mdt-sweep-"));
+  roots.push(root);
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  await execFileAsync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+  await execFileAsync(
+    "git",
+    [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "init",
+    ],
+    { cwd: repo },
+  );
+  await writeFile(join(repo, "a.txt"), "a");
+  await execFileAsync("git", ["add", "a.txt"], { cwd: repo });
+  await execFileAsync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "file"],
+    { cwd: repo },
+  );
+  return repo;
+}
+
 describe("stale workspace sweep", () => {
-  const roots: string[] = [];
   afterEach(async () => {
     for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
   });
 
-  async function makeRepo(): Promise<string> {
-    const root = await mkdtemp(join(tmpdir(), "mdt-sweep-"));
-    roots.push(root);
-    const repo = join(root, "repo");
-    await mkdir(repo);
-    await execFileAsync("git", ["init", "-q", "-b", "main"], { cwd: repo });
-    await execFileAsync(
-      "git",
-      [
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@example.com",
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        "init",
-      ],
-      { cwd: repo },
-    );
-    await writeFile(join(repo, "a.txt"), "a");
-    await execFileAsync("git", ["add", "a.txt"], { cwd: repo });
-    await execFileAsync(
-      "git",
-      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "file"],
-      { cwd: repo },
-    );
-    return repo;
-  }
-
-  it("removes worktrees of a dead runner process and keeps fresh ones", async () => {
+  it("removes only worktrees of a dead owner and keeps the rest", async () => {
     const repo = await makeRepo();
     const old = await createRunWorkspace(repo, "run-11111111", "github:1");
     const fresh = await createRunWorkspace(repo, "run-22222222", "github:2");
+    const kept = await createRunWorkspace(repo, "run-33333333", "github:3");
     const oldParent = dirname(old.path);
+    const keptParent = dirname(kept.path);
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid as number;
     const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await writeFile(
+      join(oldParent, "owner.json"),
+      JSON.stringify({ pid: dead, runId: "run-11111111", startedAt: "", worktree: "repo" }),
+    );
     await utimes(oldParent, hourAgo, hourAgo);
+    await writeFile(
+      join(keptParent, "owner.json"),
+      JSON.stringify({ pid: dead, runId: "run-33333333", startedAt: "", worktree: "repo" }),
+    );
+    await utimes(keptParent, hourAgo, hourAgo);
+    await writeFile(join(keptParent, "keep"), "publish_failed\n");
+    // A directory with the runner's prefix but no owner file is not ours to delete.
+    const foreign = await mkdtemp(join(tmpdir(), "mdt-worktree-"));
+    await utimes(foreign, hourAgo, hourAgo);
 
     const removed = await sweepStaleWorkspaces(repo, 60 * 60 * 1000);
     expect(removed).toEqual([old.path]);
     await expect(stat(old.path)).rejects.toThrow();
     await expect(stat(oldParent)).rejects.toThrow();
     expect((await stat(fresh.path)).isDirectory()).toBe(true);
+    expect((await stat(kept.path)).isDirectory()).toBe(true);
+    expect((await stat(foreign)).isDirectory()).toBe(true);
     const listed = await execFileAsync("git", ["worktree", "list"], { cwd: repo });
     expect(listed.stdout).toContain(fresh.path);
+    expect(listed.stdout).toContain(kept.path);
     expect(listed.stdout).not.toContain(old.path);
+    await rm(foreign, { recursive: true, force: true });
+  });
+});
+
+describe("candidate commit", () => {
+  it("commits the agent's edits under the agent identity, without runner configuration", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-44444444", "github:4");
+    await writeFile(join(workspace.path, "feature.ts"), "export const answer = 42;\n");
+    await mkdir(join(workspace.path, ".claude"), { recursive: true });
+    await writeFile(
+      join(workspace.path, ".claude", "settings.json"),
+      '{"permissions":{"disableSkillShellExecution":true}}',
+    );
+    await writeFile(join(workspace.path, ".mcp.json"), "{}");
+
+    const outcome = await commitAgentChanges(workspace.path, "Work item #4: add the answer");
+    expect(outcome.committed).toBe(true);
+    expect(outcome.changedFiles).toBe(1);
+    const { stdout: show } = await execFileAsync(
+      "git",
+      ["-c", "core.hooksPath=/dev/null", "show", "--stat", "--format=%an <%ae>%n%B", "HEAD"],
+      { cwd: workspace.path },
+    );
+    expect(show).toContain("myDevToDos Agent <agent@mydevtodos.invalid>");
+    expect(show).toContain("Signed-off-by: myDevToDos Agent <agent@mydevtodos.invalid>");
+    expect(show).toContain("Work item #4: add the answer");
+    expect(show).toContain("feature.ts");
+    expect(show).not.toContain("settings.json");
+    expect(show).not.toContain(".mcp.json");
+    const { stdout: names } = await execFileAsync(
+      "git",
+      ["show", "--name-only", "--format=", "HEAD"],
+      { cwd: workspace.path },
+    );
+    expect(names.trim()).toBe("feature.ts");
+
+    const again = await commitAgentChanges(workspace.path, "Work item #4: add the answer");
+    expect(again.committed).toBe(false);
+    expect(again.headSha).toBe(outcome.headSha);
+  });
+
+  it("marks a kept workspace so that the sweep leaves it alone", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-55555555", "github:5");
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid as number;
+    const parent = await keepWorkspace(workspace.path, "publish_failed: push refused");
+    const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await utimes(parent, hourAgo, hourAgo);
+    await writeFile(
+      join(parent, "owner.json"),
+      JSON.stringify({ pid: dead, runId: "run-55555555", startedAt: "", worktree: "repo" }),
+    );
+    expect(await sweepStaleWorkspaces(repo, 60 * 60 * 1000)).toEqual([]);
+    expect((await stat(workspace.path)).isDirectory()).toBe(true);
   });
 });

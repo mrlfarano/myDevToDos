@@ -17,8 +17,8 @@ Signed-off-by: Your Name <your@email.com>
 ```
 
 Add it with `git commit -s`. Pull requests are checked by [scripts/check-dco.mjs](scripts/check-dco.mjs).
-Merge commits and commits made by Dependabot are exempt: Dependabot cannot sign off,
-and its pull requests go through the same checks and review as any other.
+Merge commits are exempt. Pull requests opened by Dependabot skip the sign-off check,
+because Dependabot cannot sign off; they go through the same tests and review as any other.
 
 ## Local setup
 

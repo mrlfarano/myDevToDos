@@ -20,12 +20,18 @@ Use this against decision [D-13](decisions/0004-gate-experiment-first.md). Comma
 | Runner lease | `npm test -w @mydevtodos/core` (`runner-lease.test.ts`) | Lost runner → run failed |
 | Manifest state | `npm test -w @mydevtodos/control-plane` (`…manifest callback whose state was not recorded…`) | 400 without a recorded state |
 | Spend cap | `npm test -w @mydevtodos/adapters-claude` (`run-args.test.ts`) | `--max-budget-usd` always passed |
+| Agent environment (second review) | `npm test -w @mydevtodos/adapters-claude` (`run-env.test.ts`) | Child environment exactly as given; App key absent |
+| Verdict only from a finished result | `npm test -w @mydevtodos/runner` (`review.test.ts`) | Quoted, unfinished or repeated marker → no verdict |
+| Result delivered twice | `npm test -w @mydevtodos/core` (`finish-run.test.ts`) | Second delivery 200 `duplicate`; late result 409 |
+| Head change from GitHub | `npm test -w @mydevtodos/core` (`post-finish-sync.test.ts`) | Item in Review returns to Verify; reviewer run queued |
+| Runner identities | `npm test -w @mydevtodos/control-plane` | Idle runner 403 `no_active_run`; list, revoke, resume |
+| Container images | CI job `images` | Both images build; Compose smoke lists the runner |
 | T1.16 correlated errors | `correlated-errors.test.ts` | Slice passes until T1.12 corpus |
 | T0.6 content | [`docs/threat-model.md`](threat-model.md) | T0.6 threat rows + D-11 link |
 | CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | lint, test, build, smoke:gate |
 | T1.8 check reads (PAT) | `npm run smoke:github-checks` / PR head SHA | Lists check-runs; `evaluateCiChecks: success` when matrix jobs `verify (22)`/`(24)` pass |
 | T1.8 App token mint | `npm run smoke:github-app` (`REQUIRE_GITHUB_APP=1` to fail if unset) | `check-github-app-smoke: ok` after `GITHUB_APP_*` on control plane |
-| T1.8 installation-token API | `./scripts/hammer/installation-token-smoke.sh` | `503 github_app_not_configured` until App env; `EXPECT_INSTALLATION_TOKEN=200` after (passes on Hammer since Dec 9, 2026: App ID 6124975, installation 190751840) |
+| T1.8 installation-token API | `MDT_DEPLOY_HOST=hammer EXPECT_INSTALLATION_TOKEN=200 ./scripts/hammer/installation-token-smoke.sh` | `503 github_app_not_configured` until App env; `EXPECT_INSTALLATION_TOKEN=200` after (passes on Hammer since Dec 9, 2026: App ID 6124975, installation 190751840) |
 
 ## Human / environment gates (not automatable here)
 

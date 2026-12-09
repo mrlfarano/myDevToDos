@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
 import {
+  archiveWorkItem,
   authenticateRunner,
   canLeaveVerify,
   claimNextRun,
@@ -16,16 +17,19 @@ import {
   ingestIssueSnapshot,
   isValidSetupState,
   listRunEvents,
+  listRunners,
   listRuns,
   listWorkItems,
   loadPipelineFromFile,
   publishGateIfReviewEntered,
+  RunnerRegistrationError,
   readGitHubAppConfigFromEnv,
   recordCiStatus,
   recordReviewerVerdict,
   refreshCiCacheFromChecks,
   registerRunner,
   resolveRunnerLeaseMs,
+  revokeRunner,
   saveGitHubAppSetupState,
   submitVerdict,
   syncCiForWorkItem,
@@ -38,26 +42,21 @@ import { pingStorage, type Storage } from "@mydevtodos/storage";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { registerGitHubAppCallback } from "./github-app-callback.js";
 import { fetchOpenIssues } from "./github-sync.js";
-
 export const VERSION = "0.0.0";
-
 export type AppOptions = {
   storage: Storage;
   staticRoot: string;
   pipelinePath?: string;
 };
-
 function bearerToken(authorization: string | undefined): string | null {
   if (!authorization?.startsWith("Bearer ")) return null;
   return authorization.slice("Bearer ".length).trim() || null;
 }
-
 const SETUP_TOKEN_HINT = "Set MDT_RUNNER_SETUP_TOKEN on the control plane";
-
 /**
- * Operator endpoints (issue ingest, CI cache, smoke helpers, App setup state) change
- * gate evidence. They take the runner setup token as the operator credential, and they
- * refuse to answer when the control plane has none.
+ * Operator endpoints (issue ingest, CI cache, runner administration, smoke helpers, App
+ * setup state) change gate evidence. They take the runner setup token as the operator
+ * credential, and they refuse to answer when the control plane has none.
  */
 async function requireOperator(request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
   const setup = process.env.MDT_RUNNER_SETUP_TOKEN;
@@ -73,17 +72,36 @@ async function requireOperator(request: FastifyRequest, reply: FastifyReply): Pr
   }
   return true;
 }
-
+/**
+ * The board is readable by anyone who can reach the control plane unless
+ * MDT_BOARD_TOKEN is set; then the same token is required on every read route.
+ */
+async function requireBoardReader(request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+  const expected = process.env.MDT_BOARD_TOKEN;
+  if (!expected) return true;
+  if (!tokenMatches(expected, bearerToken(request.headers.authorization))) {
+    await reply.status(401).send({ error: "invalid_board_token" });
+    return false;
+  }
+  return true;
+}
+function gateView(storage: Storage, workItemId: string) {
+  const pullRequest = getPullRequest(storage, workItemId);
+  const headSha = pullRequest?.headSha ?? null;
+  return {
+    gate: canLeaveVerify(storage, workItemId),
+    pullRequest,
+    ciChecks: headSha !== null ? getCiChecksForHead(storage, workItemId, headSha) : [],
+    verdict: headSha !== null ? getReviewerVerdict(storage, workItemId, headSha) : null,
+  };
+}
 export function buildApp(options: AppOptions): FastifyInstance {
   const { storage, staticRoot, pipelinePath } = options;
   const app = Fastify({ logger: true });
-
   if (pipelinePath && existsSync(pipelinePath)) {
     loadPipelineFromFile(storage, pipelinePath);
   }
-
   registerGitHubAppCallback(app, storage);
-
   app.get("/health", async (): Promise<HealthStatus> => {
     const checks: Record<string, "ok" | "fail"> = { database: "ok", pipeline: "ok" };
     try {
@@ -98,40 +116,49 @@ export function buildApp(options: AppOptions): FastifyInstance {
     }
     return { status: "ok", service: "control-plane", version: VERSION, checks };
   });
-
-  /** The board is public to anyone who can reach the control plane; it stays read-only. */
-  app.get("/api/v1/work-items", async () => {
+  app.get("/api/v1/work-items", async (request, reply) => {
+    if (!(await requireBoardReader(request, reply))) return reply;
     const items = listWorkItems(storage).map((item) => {
       const stage = item.stageKey?.toLowerCase();
       if (stage !== "verify" && stage !== "review") return item;
-      const gate = canLeaveVerify(storage, item.id);
-      const pullRequest = getPullRequest(storage, item.id);
-      const ciChecks =
-        pullRequest?.headSha != null
-          ? getCiChecksForHead(storage, item.id, pullRequest.headSha)
-          : [];
-      const verdict =
-        pullRequest?.headSha != null
-          ? getReviewerVerdict(storage, item.id, pullRequest.headSha)
-          : null;
-      return { ...item, gate, pullRequest, ciChecks, verdict };
+      return { ...item, ...gateView(storage, item.id) };
     });
     return { items };
   });
-  app.get("/api/v1/runs", async () => ({ runs: listRuns(storage) }));
-  app.get<{ Params: { runId: string } }>("/api/v1/runs/:runId/events", async (request) => ({
-    events: listRunEvents(storage, request.params.runId),
-  }));
-
+  app.get("/api/v1/runs", async (request, reply) => {
+    if (!(await requireBoardReader(request, reply))) return reply;
+    return { runs: listRuns(storage) };
+  });
+  app.get<{ Params: { runId: string } }>("/api/v1/runs/:runId/events", async (request, reply) => {
+    if (!(await requireBoardReader(request, reply))) return reply;
+    return { events: listRunEvents(storage, request.params.runId) };
+  });
   app.post("/api/v1/integrations/github/sync", async (request, reply) => {
     if (!(await requireOperator(request, reply))) return reply;
-    const token = process.env.GITHUB_TOKEN;
     const owner = process.env.GITHUB_OWNER;
     const repo = process.env.GITHUB_REPO;
-    if (!token || !owner || !repo) {
+    if (!owner || !repo) {
       return reply.status(503).send({
         error: "github_not_configured",
-        message: "Set GITHUB_TOKEN, GITHUB_OWNER, and GITHUB_REPO",
+        message: "Set GITHUB_OWNER and GITHUB_REPO, and GITHUB_TOKEN or the GitHub App",
+      });
+    }
+    // Issues need the `issues` permission; the App read is used when it has it.
+    let token: string | undefined = process.env.GITHUB_TOKEN || undefined;
+    if (!token) {
+      const app = readGitHubAppConfigFromEnv();
+      if (app) {
+        try {
+          token = (await createInstallationAccessToken(app)).token;
+        } catch {
+          token = undefined;
+        }
+      }
+    }
+    if (!token) {
+      return reply.status(503).send({
+        error: "github_not_configured",
+        message: "Set GITHUB_TOKEN, or configure the GitHub App with the issues permission",
       });
     }
     const pipeline = getActivePipeline(storage);
@@ -155,7 +182,6 @@ export function buildApp(options: AppOptions): FastifyInstance {
     }
     return { synced: issues.length, results };
   });
-
   app.post<{
     Body: {
       host: string;
@@ -180,7 +206,6 @@ export function buildApp(options: AppOptions): FastifyInstance {
       item: listWorkItems(storage).find((item) => item.hostId === request.body.hostId),
     };
   });
-
   app.post<{ Body: { name: string; token: string; runnerRole?: string } }>(
     "/api/v1/runners/register",
     async (request, reply) => {
@@ -210,11 +235,45 @@ export function buildApp(options: AppOptions): FastifyInstance {
       } else if (!tokenMatches(expected, provided)) {
         return reply.status(401).send({ error: "invalid_setup_token" });
       }
-      const runner = registerRunner(storage, request.body.name, request.body.token, role);
-      return { runnerId: runner.id, runnerRole: runner.runnerRole };
+      if (!request.body?.name || !request.body?.token) {
+        return reply.status(400).send({ error: "name_and_token_required" });
+      }
+      try {
+        const runner = registerRunner(storage, request.body.name, request.body.token, role);
+        return { runnerId: runner.id, runnerRole: runner.runnerRole };
+      } catch (error) {
+        if (error instanceof RunnerRegistrationError) {
+          return reply.status(error.code === "role_mismatch" ? 409 : 403).send({
+            error: error.code,
+          });
+        }
+        throw error;
+      }
     },
   );
-
+  app.get("/api/v1/runners", async (request, reply) => {
+    if (!(await requireOperator(request, reply))) return reply;
+    return { runners: listRunners(storage) };
+  });
+  app.delete<{ Params: { runnerId: string } }>(
+    "/api/v1/runners/:runnerId",
+    async (request, reply) => {
+      if (!(await requireOperator(request, reply))) return reply;
+      const result = revokeRunner(storage, request.params.runnerId);
+      if (!result) return reply.status(404).send({ error: "runner_not_found" });
+      return { ok: true, revoked: true, failedRuns: result.failedRuns };
+    },
+  );
+  app.post<{ Params: { workItemId: string } }>(
+    "/api/v1/work-items/:workItemId/archive",
+    async (request, reply) => {
+      if (!(await requireOperator(request, reply))) return reply;
+      if (!archiveWorkItem(storage, request.params.workItemId)) {
+        return reply.status(404).send({ error: "work_item_not_found" });
+      }
+      return { ok: true };
+    },
+  );
   app.post<{ Querystring: { claim?: string } }>(
     "/api/v1/runners/heartbeat",
     async (request, reply) => {
@@ -222,18 +281,21 @@ export function buildApp(options: AppOptions): FastifyInstance {
       if (!token) return reply.status(401).send({ error: "missing_token" });
       const runner = authenticateRunner(storage, token);
       if (!runner) return reply.status(401).send({ error: "invalid_token" });
-      touchRunner(storage, runner.id);
+      // Runs of runners that missed their lease are failed before this runner is touched,
+      // so one heartbeat cannot keep another runner's lost run alive, and the timer in
+      // bootstrap does the same without a heartbeat.
       expireLostRuns(storage, resolveRunnerLeaseMs());
+      touchRunner(storage, runner.id);
       // A busy runner sends ?claim=false to renew its lease without taking a second run.
       const assignment = request.query.claim === "false" ? null : claimNextRun(storage, runner.id);
       return { runnerId: runner.id, assignment };
     },
   );
-
   app.post<{
     Params: { runId: string };
     Body: {
       status: "succeeded" | "failed";
+      blockedReason?: string | null;
       sessionId?: string | null;
       totalCostUsd?: number | null;
       headSha?: string | null;
@@ -249,30 +311,68 @@ export function buildApp(options: AppOptions): FastifyInstance {
       };
       verdict?: { verdict: "pass" | "fail"; commitSha: string; details?: string };
     };
-  }>("/api/v1/runs/:runId/complete", async (request, reply) => {
+  }>(
+    "/api/v1/runs/:runId/complete",
+    {
+      // Transcripts of long runs are large; the default 1 MiB body limit would drop them.
+      bodyLimit: 32 * 1024 * 1024,
+    },
+    async (request, reply) => {
+      const token = bearerToken(request.headers.authorization);
+      if (!token) return reply.status(401).send({ error: "missing_token" });
+      const runner = authenticateRunner(storage, token);
+      if (!runner) return reply.status(401).send({ error: "invalid_token" });
+      const run = storage.db
+        .prepare(`SELECT work_item_id, runner_id, head_sha, role FROM runs WHERE id = ?`)
+        .get(request.params.runId) as
+        | {
+            work_item_id: string;
+            runner_id: string | null;
+            head_sha: string | null;
+            role: string | null;
+          }
+        | undefined;
+      if (!run) return reply.status(404).send({ error: "run_not_found" });
+      if (run.runner_id !== runner.id) {
+        return reply.status(403).send({ error: "run_not_owned" });
+      }
+      const outcome = finishRun(storage, request.params.runId, run.work_item_id, request.body);
+      if (!outcome.ok) {
+        return reply.status(outcome.error === "run_not_found" ? 404 : 409).send({
+          error: outcome.error,
+          status: outcome.status,
+        });
+      }
+      if (outcome.duplicate) return { ok: true, duplicate: true };
+      // The verdict is an explicit field bound to a commit; nothing is inferred from
+      // transcript text. A verdict counts only from a successful run for the commit the
+      // runner was handed.
+      const verdict = recordReviewerVerdict(
+        storage,
+        runner,
+        run.work_item_id,
+        request.body.verdict,
+        {
+          runStatus: request.body.status,
+          candidateSha: run.head_sha,
+        },
+      );
+      await syncCiForWorkItem(storage, run.work_item_id);
+      return verdict?.accepted ? { ok: true, verdict } : { ok: true };
+    },
+  );
+  app.post("/api/v1/github/installation-token", async (request, reply) => {
     const token = bearerToken(request.headers.authorization);
     if (!token) return reply.status(401).send({ error: "missing_token" });
     const runner = authenticateRunner(storage, token);
     if (!runner) return reply.status(401).send({ error: "invalid_token" });
-    const run = storage.db
-      .prepare(`SELECT work_item_id, runner_id FROM runs WHERE id = ?`)
-      .get(request.params.runId) as { work_item_id: string; runner_id: string | null } | undefined;
-    if (!run) return reply.status(404).send({ error: "run_not_found" });
-    if (run.runner_id !== runner.id) {
-      return reply.status(403).send({ error: "run_not_owned" });
-    }
-    finishRun(storage, request.params.runId, run.work_item_id, request.body);
-    // The verdict is an explicit field bound to a commit; nothing is inferred from transcript text.
-    const verdict = recordReviewerVerdict(storage, runner, run.work_item_id, request.body.verdict);
-    await syncCiForWorkItem(storage, run.work_item_id);
-    return verdict?.accepted ? { ok: true, verdict } : { ok: true };
-  });
-
-  app.post("/api/v1/github/installation-token", async (request, reply) => {
-    const token = bearerToken(request.headers.authorization);
-    if (!token) return reply.status(401).send({ error: "missing_token" });
-    if (!authenticateRunner(storage, token)) {
-      return reply.status(401).send({ error: "invalid_token" });
+    // Installation tokens carry the App's full permissions. A runner gets one only
+    // while it is executing a run, never for merely being registered.
+    const active = storage.db
+      .prepare(`SELECT COUNT(*) AS n FROM runs WHERE runner_id = ? AND status = 'running'`)
+      .get(runner.id) as { n: number };
+    if (active.n === 0) {
+      return reply.status(403).send({ error: "no_active_run" });
     }
     const config = readGitHubAppConfigFromEnv();
     if (!config) {
@@ -282,6 +382,24 @@ export function buildApp(options: AppOptions): FastifyInstance {
     return { token: installation.token, expiresAt: installation.expiresAt };
   });
 
+  // Operator check that the GitHub App is configured and its key is accepted. The token
+  // is minted and dropped; it never leaves the process.
+  app.post("/api/v1/github/app-check", async (request, reply) => {
+    if (!(await requireOperator(request, reply))) return reply;
+    const config = readGitHubAppConfigFromEnv();
+    if (!config) {
+      return reply.status(503).send({ error: "github_app_not_configured" });
+    }
+    try {
+      const installation = await createInstallationAccessToken(config);
+      return { ok: true, expiresAt: installation.expiresAt };
+    } catch (error) {
+      return reply.status(502).send({
+        error: "github_app_unreachable",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
   app.post<{
     Body: {
       workItemId: string;
@@ -294,6 +412,14 @@ export function buildApp(options: AppOptions): FastifyInstance {
     if (!token) return reply.status(401).send({ error: "missing_token" });
     const runner = authenticateRunner(storage, token);
     if (!runner) return reply.status(401).send({ error: "invalid_token" });
+    // Standalone verdicts are the fallback for a runner that could not deliver the run
+    // result; they are accepted only from a reviewer that holds a running run on the item.
+    const holds = storage.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM runs WHERE runner_id = ? AND work_item_id = ? AND status = 'running' AND role = 'reviewer'`,
+      )
+      .get(runner.id, request.body.workItemId) as { n: number };
+    if (holds.n === 0) return reply.status(403).send({ error: "no_reviewer_run" });
     const result = submitVerdict(
       storage,
       runner,
@@ -306,7 +432,6 @@ export function buildApp(options: AppOptions): FastifyInstance {
     await syncCiForWorkItem(storage, request.body.workItemId);
     return { ok: true };
   });
-
   app.post<{ Body: { state: string } }>(
     "/api/v1/github/app-setup/state",
     async (request, reply) => {
@@ -318,7 +443,6 @@ export function buildApp(options: AppOptions): FastifyInstance {
       return { ok: true, expiresAt: saved.expiresAt };
     },
   );
-
   app.post<{
     Body: {
       workItemId: string;
@@ -340,7 +464,6 @@ export function buildApp(options: AppOptions): FastifyInstance {
     });
     return { ok: true };
   });
-
   app.post<{
     Body: {
       workItemId: string;
@@ -369,24 +492,13 @@ export function buildApp(options: AppOptions): FastifyInstance {
     }
     return { ok: true };
   });
-
   app.get<{ Params: { workItemId: string } }>(
     "/api/v1/work-items/:workItemId/gate",
-    async (request) => {
-      const gate = canLeaveVerify(storage, request.params.workItemId);
-      const pr = getPullRequest(storage, request.params.workItemId);
-      const ciChecks =
-        pr?.headSha != null
-          ? getCiChecksForHead(storage, request.params.workItemId, pr.headSha)
-          : [];
-      const verdict =
-        pr?.headSha != null
-          ? getReviewerVerdict(storage, request.params.workItemId, pr.headSha)
-          : null;
-      return { gate, pullRequest: pr, ciChecks, verdict };
+    async (request, reply) => {
+      if (!(await requireBoardReader(request, reply))) return reply;
+      return gateView(storage, request.params.workItemId);
     },
   );
-
   if (existsSync(staticRoot)) {
     app.register(fastifyStatic, { root: staticRoot, prefix: "/" });
     app.setNotFoundHandler((request, reply) => {
@@ -399,14 +511,11 @@ export function buildApp(options: AppOptions): FastifyInstance {
       return reply.status(404).send({ error: "not_found" });
     });
   }
-
   app.addHook("onClose", async () => {
     storage.db.close();
   });
-
   return app;
 }
-
 export function defaultStaticRoot(): string {
   return resolve(fileURLToPath(import.meta.url), "../../../web/dist");
 }

@@ -1,10 +1,11 @@
 import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
+import { commitAgentChanges } from "./agent-commit.js";
 import { pushBranchAndOpenDraftPr } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
 import { writePreparedClaudeConfig } from "./prepared-settings.js";
 import { reviewCandidate } from "./review-candidate.js";
-import { createRunWorkspace, removeWorkspace } from "./workspace.js";
+import { createRunWorkspace, keepWorkspace, removeWorkspace } from "./workspace.js";
 
 async function fetchInstallationToken(runnerToken: string): Promise<string | null> {
   const base = (process.env.MDT_CONTROL_PLANE_URL ?? "http://127.0.0.1:8080").replace(/\/$/, "");
@@ -23,45 +24,9 @@ async function fetchInstallationToken(runnerToken: string): Promise<string | nul
   }
 }
 
-/**
- * What an agent process may see of the runner's environment (T1.11). The runner process
- * holds the GitHub App private key and the setup tokens; an agent with shell access on
- * the same host must not read them out of its own environment. Model credentials and
- * the settings Claude Code needs stay; everything else is dropped.
- */
-const AGENT_ENV_ALLOWLIST = [
-  /^PATH$/,
-  /^HOME$/,
-  /^USER$/,
-  /^LOGNAME$/,
-  /^SHELL$/,
-  /^(LANG|LC_.*)$/,
-  /^TERM$/,
-  /^COLORTERM$/,
-  /^(TMPDIR|TEMP|TMP)$/,
-  /^XDG_.*$/,
-  /^(NO_COLOR|CI)$/,
-  /^ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL)$/,
-  /^CLAUDE_CODE_.*$/,
-  /^CLAUDE_CONFIG_DIR$/,
-  /^HTTPS?_PROXY$/i,
-  /^NO_PROXY$/i,
-  /^SSH_AUTH_SOCK$/,
-  /^GIT_/,
-];
+import { buildAgentEnv } from "./agent-env.js";
 
-export function buildAgentEnv(
-  base: NodeJS.ProcessEnv,
-  extra: Record<string, string> = {},
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(base)) {
-    if (value !== undefined && AGENT_ENV_ALLOWLIST.some((pattern) => pattern.test(key))) {
-      env[key] = value;
-    }
-  }
-  return { ...env, ...extra };
-}
+export { buildAgentEnv };
 
 function maxTurnsFromEnv(name: string, fallback: number): number {
   const parsed = Number(process.env[name]);
@@ -70,6 +35,8 @@ function maxTurnsFromEnv(name: string, fallback: number): number {
 
 export type ExecuteResult = {
   status: "succeeded" | "failed";
+  /** Why a run failed when the agent session itself did not (publishing, candidate). */
+  blockedReason?: string;
   sessionId: string | null;
   totalCostUsd: number | null;
   headSha: string | null;
@@ -79,6 +46,22 @@ export type ExecuteResult = {
   pullRequest?: { url: string; number: number; headSha: string; branch: string; base: string };
   verdict?: { verdict: "pass" | "fail"; commitSha: string; details: string };
 };
+
+/** Reasons a run fails after its agent session, recorded on the run and in the event log. */
+export type PublishBlockReason =
+  | "publish_not_configured"
+  | "no_candidate_changes"
+  | "publish_failed";
+
+class PublishError extends Error {
+  constructor(
+    readonly reason: PublishBlockReason,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PublishError";
+  }
+}
 
 export async function executeRun(
   assignment: RunAssignment,
@@ -98,6 +81,7 @@ export async function executeRun(
       });
       return {
         status: "failed",
+        blockedReason: "no_candidate_commit",
         sessionId: null,
         totalCostUsd: null,
         headSha: null,
@@ -107,27 +91,44 @@ export async function executeRun(
       };
     }
     const token = await fetchInstallationToken(runnerToken);
-    const result = await reviewCandidate({
-      repoRoot,
-      assignment,
-      candidate,
-      installationToken: token,
-      maxTurns: maxTurnsFromEnv("MDT_REVIEWER_MAX_TURNS", 16),
-      events,
-    });
-    return {
-      status: result.status,
-      sessionId: result.sessionId,
-      totalCostUsd: result.totalCostUsd,
-      headSha: candidate.headSha,
-      branch: candidate.branch,
-      workspacePath: null,
-      events,
-      verdict: result.verdict,
-    };
+    try {
+      const result = await reviewCandidate({
+        repoRoot,
+        assignment,
+        candidate,
+        installationToken: token,
+        maxTurns: maxTurnsFromEnv("MDT_REVIEWER_MAX_TURNS", 16),
+        env: process.env,
+        events,
+      });
+      return {
+        status: result.status,
+        sessionId: result.sessionId,
+        totalCostUsd: result.totalCostUsd,
+        headSha: candidate.headSha,
+        branch: candidate.branch,
+        workspacePath: null,
+        events,
+        verdict: result.verdict,
+      };
+    } catch (error) {
+      // The candidate could not be checked out or compared: no review, no verdict.
+      events.push({ eventType: "error", payload: { message: describe(error) } });
+      return {
+        status: "failed",
+        blockedReason: "candidate_unavailable",
+        sessionId: null,
+        totalCostUsd: null,
+        headSha: candidate.headSha,
+        branch: candidate.branch,
+        workspacePath: null,
+        events,
+      };
+    }
   }
 
   let workspace: Awaited<ReturnType<typeof createRunWorkspace>> | null = null;
+  let kept = false;
   try {
     workspace = await createRunWorkspace(repoRoot, assignment.runId, assignment.workItemId);
     const configRoot = `${workspace.path}-config`;
@@ -141,7 +142,7 @@ export async function executeRun(
         instructions: "Implementer agent for myDevToDos.",
         settingsPath,
         maxTurns: maxTurnsFromEnv("MDT_IMPLEMENTER_MAX_TURNS", 8),
-        env: buildAgentEnv(process.env, { CLAUDE_CONFIG_DIR: claudeConfigDir }),
+        env: buildAgentEnv(process.env, { CLAUDE_CONFIG_DIR: claudeConfigDir, CI: "1" }),
       },
       (event: RunEvent) => {
         const payload =
@@ -152,52 +153,116 @@ export async function executeRun(
       },
     );
 
-    let pullRequest: ExecuteResult["pullRequest"];
+    const base = {
+      sessionId: result.sessionId,
+      totalCostUsd: result.chargedCostUsd,
+      branch: workspace.branch,
+      events,
+    };
+    if (result.status !== "succeeded") {
+      return { ...base, status: "failed", headSha: null, workspacePath: null };
+    }
+    if (!owner || !repo) {
+      events.push({
+        eventType: "error",
+        payload: {
+          message:
+            "The agent finished, but GITHUB_OWNER and GITHUB_REPO are not set on this runner, so no candidate was published.",
+          reason: "publish_not_configured",
+        },
+      });
+      return {
+        ...base,
+        status: "failed",
+        blockedReason: "publish_not_configured",
+        headSha: null,
+        workspacePath: null,
+      };
+    }
+
+    // The session went well; the work is not a candidate until it is a commit with a
+    // draft pull request. Everything that can fail here is recorded, and the worktree is
+    // kept so nothing the agent wrote is lost with a failed push.
     let headSha: string | null = null;
-    if (result.status === "succeeded" && owner && repo) {
-      try {
-        const token = await fetchInstallationToken(runnerToken);
-        const pr = await pushBranchAndOpenDraftPr({
-          repoRoot: workspace.path,
-          branch: workspace.branch,
-          owner,
-          repo,
-          issueNumber: assignment.hostId,
-          title: assignment.title,
-          body: assignment.body,
-          installationToken: token ?? undefined,
-        });
-        headSha = pr.headSha;
-        pullRequest = {
+    try {
+      const commit = await commitAgentChanges(
+        workspace.path,
+        `Work item #${assignment.hostId}: ${assignment.title}`,
+      );
+      events.push({
+        eventType: "candidate.committed",
+        payload: {
+          committed: commit.committed,
+          headSha: commit.headSha,
+          changedFiles: commit.changedFiles,
+        },
+      });
+      if (!commit.committed) {
+        throw new PublishError(
+          "no_candidate_changes",
+          "The agent session ended without a change to the repository, so there is no candidate to review.",
+        );
+      }
+      const token = await fetchInstallationToken(runnerToken);
+      const pr = await pushBranchAndOpenDraftPr({
+        repoRoot: workspace.path,
+        branch: workspace.branch,
+        owner,
+        repo,
+        issueNumber: assignment.hostId,
+        title: assignment.title,
+        body: assignment.body,
+        installationToken: token ?? undefined,
+      });
+      headSha = pr.headSha;
+      return {
+        ...base,
+        status: "succeeded",
+        headSha,
+        workspacePath: null,
+        pullRequest: {
           url: pr.url,
           number: pr.number,
           headSha: pr.headSha,
           branch: workspace.branch,
           base: pr.base,
-        };
-      } catch (error) {
-        events.push({
-          eventType: "error",
-          payload: {
-            message: redactSecrets(error instanceof Error ? error.message : String(error)),
-          },
-        });
+        },
+      };
+    } catch (error) {
+      const reason = error instanceof PublishError ? error.reason : "publish_failed";
+      const message = redactSecrets(describe(error));
+      const keep = reason === "publish_failed";
+      if (keep) {
+        const parent = await keepWorkspace(workspace.path, `${reason}: ${message}`).catch(
+          () => null,
+        );
+        kept = parent !== null;
       }
+      events.push({
+        eventType: "error",
+        payload: {
+          message: keep
+            ? `${message} The worktree was kept at ${workspace.path} (branch ${workspace.branch}); remove its keep file to let the runner sweep it.`
+            : message,
+          reason,
+          workspaceKept: kept,
+        },
+      });
+      return {
+        ...base,
+        status: "failed",
+        blockedReason: reason,
+        headSha,
+        workspacePath: kept ? workspace.path : null,
+      };
     }
-
-    return {
-      status: result.status,
-      sessionId: result.sessionId,
-      totalCostUsd: result.chargedCostUsd,
-      headSha,
-      branch: workspace.branch,
-      workspacePath: workspace.path,
-      events,
-      pullRequest,
-    };
   } finally {
-    if (workspace) {
+    if (workspace && !kept) {
       await removeWorkspace(workspace.path, repoRoot, workspace.branch);
     }
   }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

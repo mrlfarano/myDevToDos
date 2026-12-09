@@ -77,31 +77,35 @@ const FAILED_CONCLUSIONS = new Set([
   "stale",
 ]);
 
+/** What GitHub reported about the check suites of the commit, beyond the check runs. */
+export type CiEvaluationOptions = {
+  /** `false` while a GitHub Actions suite for this commit is still queued or running. */
+  suitesCompleted?: boolean;
+};
 /**
  * CI counts only when every required check concluded `success` from GitHub Actions
- * on this commit. A failed check is a failure (not "still waiting"); `skipped` and
- * `neutral` never count as a pass (T1.15).
+ * on this commit (T1.15). A failed, skipped or neutral check is a failure: a matrix
+ * member that did not run proves nothing. A suite that is not complete keeps the
+ * result pending, so a member that has not been created yet cannot be mistaken for
+ * an absent one.
  */
 export function evaluateCiChecks(
   checks: { name: string; conclusion: string | null; app?: { slug?: string } | null }[],
+  options: CiEvaluationOptions = {},
 ): "success" | "pending" | "failure" {
   const ci = checks.filter((check) => isRequiredCiCheckName(check.name));
   if (ci.length === 0) return "pending";
-  const actionable = ci.filter(
-    (check) => check.conclusion !== "skipped" && check.conclusion !== "neutral",
-  );
-  if (actionable.length === 0) return "failure";
-  if (actionable.some((check) => FAILED_CONCLUSIONS.has(check.conclusion ?? ""))) {
+  if (options.suitesCompleted === false) return "pending";
+  if (ci.some((check) => check.conclusion === "skipped" || check.conclusion === "neutral")) {
     return "failure";
   }
-  if (
-    actionable.some(
-      (check) => check.conclusion === "success" && check.app?.slug !== "github-actions",
-    )
-  ) {
+  if (ci.some((check) => FAILED_CONCLUSIONS.has(check.conclusion ?? ""))) {
     return "failure";
   }
-  if (actionable.some((check) => check.conclusion !== "success")) return "pending";
+  if (ci.some((check) => check.conclusion === "success" && check.app?.slug !== "github-actions")) {
+    return "failure";
+  }
+  if (ci.some((check) => check.conclusion !== "success")) return "pending";
   return "success";
 }
 
@@ -116,8 +120,9 @@ export function refreshCiCacheFromChecks(
   workItemId: string,
   headSha: string,
   checks: CiCheckSnapshot[],
+  options: CiEvaluationOptions = {},
 ): void {
-  recordCiStatus(storage, workItemId, headSha, evaluateCiChecks(checks));
+  recordCiStatus(storage, workItemId, headSha, evaluateCiChecks(checks, options));
   storage.db
     .prepare(`UPDATE gate_ci_cache SET checks_json = ? WHERE work_item_id = ? AND head_sha = ?`)
     .run(JSON.stringify(checks), workItemId, headSha);

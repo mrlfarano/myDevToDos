@@ -1,17 +1,24 @@
 import { createSign } from "node:crypto";
-
+import type { Storage } from "@mydevtodos/storage";
 export type CheckRunSummary = {
   name: string;
   conclusion: string | null;
   app?: { slug?: string } | null;
 };
-
+export type CheckSuiteSummary = {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  app?: { slug?: string } | null;
+};
 export type GitHubAppConfig = {
   appId: string;
   privateKey: string;
   installationId: string;
 };
-
+const API_ROOT = "https://api.github.com";
+const PER_PAGE = 100;
+const MAX_PAGES = 20;
 export function readGitHubAppConfigFromEnv(): GitHubAppConfig | null {
   const appId = process.env.GITHUB_APP_ID;
   const privateKey = process.env.GITHUB_APP_PRIVATE_KEY?.replace(/\\n/g, "\n");
@@ -19,12 +26,10 @@ export function readGitHubAppConfigFromEnv(): GitHubAppConfig | null {
   if (!appId || !privateKey || !installationId) return null;
   return { appId, privateKey, installationId };
 }
-
 function base64Url(input: Buffer | string): string {
   const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
   return buf.toString("base64url");
 }
-
 export function createAppJwt(config: GitHubAppConfig): string {
   const now = Math.floor(Date.now() / 1000);
   const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
@@ -34,13 +39,19 @@ export function createAppJwt(config: GitHubAppConfig): string {
   signer.end();
   return `${header}.${payload}.${signer.sign(config.privateKey, "base64url")}`;
 }
-
+type TokenResponse = { token: string; expires_at: string };
+/**
+ * Mints an installation token. Only the control plane holds the App private key and
+ * mints tokens; a runner receives one only while it owns a running run (see the
+ * installation-token route), because a GitHub App installation token carries the
+ * whole permission set of the App and cannot be narrowed to one repository or run.
+ */
 export async function createInstallationAccessToken(
   config: GitHubAppConfig,
 ): Promise<{ token: string; expiresAt: string }> {
   const jwt = createAppJwt(config);
   const response = await fetch(
-    `https://api.github.com/app/installations/${config.installationId}/access_tokens`,
+    `${API_ROOT}/app/installations/${config.installationId}/access_tokens`,
     {
       method: "POST",
       headers: {
@@ -48,50 +59,209 @@ export async function createInstallationAccessToken(
         accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28",
       },
+      signal: AbortSignal.timeout(30_000),
     },
   );
   if (!response.ok) {
     throw new Error(`installation token failed: HTTP ${response.status}`);
   }
-  const body = (await response.json()) as { token: string; expires_at: string };
+  const body = (await response.json()) as TokenResponse;
   return { token: body.token, expiresAt: body.expires_at };
 }
-
+type Headers = Record<string, string>;
+function apiHeaders(token: string, json: boolean): Headers {
+  return {
+    authorization: `Bearer ${token}`,
+    accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28",
+    "user-agent": "mydevtodos-control-plane",
+    ...(json ? { "content-type": "application/json" } : {}),
+  };
+}
+async function readJson<T>(response: Response, what: string): Promise<T> {
+  if (!response.ok) {
+    throw new Error(`${what} failed: HTTP ${response.status}`);
+  }
+  return (await response.json()) as T;
+}
+/**
+ * Reads every page of a list endpoint; a large check list is not silently cut.
+ * GitHub wraps lists in an object (`{ total_count, check_runs: [...] }`); a bare
+ * array, as test doubles and some proxies return, is accepted too.
+ */
+async function readAllPages<T>(
+  path: string,
+  token: string,
+  what: string,
+  listKey: string,
+): Promise<T[]> {
+  const items: T[] = [];
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const separator = path.includes("?") ? "&" : "?";
+    const response = await fetch(
+      `${API_ROOT}${path}${separator}per_page=${PER_PAGE}&page=${page}`,
+      {
+        headers: apiHeaders(token, false),
+        signal: AbortSignal.timeout(30_000),
+      },
+    );
+    const body = await readJson<unknown>(response, what);
+    const batch = Array.isArray(body)
+      ? (body as T[])
+      : (((body as Record<string, unknown>)[listKey] as T[] | undefined) ?? []);
+    items.push(...batch);
+    if (batch.length < PER_PAGE) break;
+  }
+  return items;
+}
 export async function listCommitCheckRuns(params: {
   owner: string;
   repo: string;
   ref: string;
   token: string;
 }): Promise<CheckRunSummary[]> {
-  const response = await fetch(
-    `https://api.github.com/repos/${params.owner}/${params.repo}/commits/${params.ref}/check-runs`,
-    {
-      headers: {
-        authorization: `Bearer ${params.token}`,
-        accept: "application/vnd.github+json",
-        "x-github-api-version": "2022-11-28",
-        "user-agent": "mydevtodos-control-plane",
-      },
-      signal: AbortSignal.timeout(30_000),
-    },
+  type Raw = { name: string; conclusion: string | null; app?: { slug?: string } | null };
+  const runs = await readAllPages<Raw>(
+    `/repos/${params.owner}/${params.repo}/commits/${params.ref}/check-runs`,
+    params.token,
+    "check-runs",
+    "check_runs",
   );
-  if (!response.ok) {
-    throw new Error(`check-runs failed: HTTP ${response.status}`);
-  }
-  const body = (await response.json()) as {
-    check_runs: {
-      name: string;
-      conclusion: string | null;
-      app?: { slug?: string };
-    }[];
-  };
-  return body.check_runs.map((run) => ({
+  return runs.map((run) => ({
     name: run.name,
     conclusion: run.conclusion,
     app: run.app ?? null,
   }));
 }
-
+/** Check suites tell whether GitHub Actions finished creating and running its jobs. */
+export async function listCommitCheckSuites(params: {
+  owner: string;
+  repo: string;
+  ref: string;
+  token: string;
+}): Promise<CheckSuiteSummary[]> {
+  type Raw = {
+    id: number;
+    status: string;
+    conclusion: string | null;
+    app?: { slug?: string } | null;
+  };
+  const suites = await readAllPages<Raw>(
+    `/repos/${params.owner}/${params.repo}/commits/${params.ref}/check-suites`,
+    params.token,
+    "check-suites",
+    "check_suites",
+  );
+  return suites.map((suite) => ({
+    id: suite.id,
+    status: suite.status,
+    conclusion: suite.conclusion,
+    app: suite.app ?? null,
+  }));
+}
+/**
+ * Whether the GitHub Actions suites for a commit are complete. `undefined` means no
+ * Actions suite exists for the commit (unknown), `false` means one is still running.
+ */
+export function githubActionsSuitesCompleted(suites: CheckSuiteSummary[]): boolean | undefined {
+  const actions = suites.filter((suite) => suite.app?.slug === "github-actions");
+  if (actions.length === 0) return undefined;
+  return actions.every((suite) => suite.status === "completed");
+}
+export type PullRequestHead = {
+  number: number;
+  state: string;
+  headSha: string;
+  headRef: string | null;
+  baseRef: string | null;
+  htmlUrl: string;
+};
+/** The pull request as GitHub sees it now; `null` when it no longer exists. */
+export async function getPullRequestHead(params: {
+  owner: string;
+  repo: string;
+  number: number;
+  token: string;
+}): Promise<PullRequestHead | null> {
+  const response = await fetch(
+    `${API_ROOT}/repos/${params.owner}/${params.repo}/pulls/${params.number}`,
+    { headers: apiHeaders(params.token, false), signal: AbortSignal.timeout(30_000) },
+  );
+  if (response.status === 404) return null;
+  type Raw = {
+    number: number;
+    state: string;
+    html_url: string;
+    head: { sha?: string; ref?: string };
+    base?: { ref?: string };
+  };
+  const body = await readJson<Raw>(response, "pull request read");
+  return {
+    number: body.number,
+    state: body.state,
+    headSha: body.head?.sha ?? "",
+    headRef: body.head?.ref ?? null,
+    baseRef: body.base?.ref ?? null,
+    htmlUrl: body.html_url,
+  };
+}
+export type CheckRunBody = {
+  name: string;
+  headSha: string;
+  status: "in_progress" | "completed";
+  conclusion?: "success" | "failure" | "neutral" | "cancelled" | "timed_out" | "skipped";
+  title: string;
+  summary: string;
+};
+export async function createCheckRun(
+  params: CheckRunBody & {
+    owner: string;
+    repo: string;
+    token: string;
+  },
+): Promise<{ id: number }> {
+  const response = await fetch(`${API_ROOT}/repos/${params.owner}/${params.repo}/check-runs`, {
+    method: "POST",
+    headers: apiHeaders(params.token, true),
+    body: JSON.stringify({
+      name: params.name,
+      head_sha: params.headSha,
+      status: params.status,
+      conclusion: params.status === "completed" ? params.conclusion : undefined,
+      output: { title: params.title, summary: params.summary },
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const body = await readJson<{ id: number }>(response, "check run create");
+  return { id: body.id };
+}
+/** Updates one existing check run; `false` when GitHub no longer knows it. */
+export async function updateCheckRun(
+  params: CheckRunBody & {
+    owner: string;
+    repo: string;
+    token: string;
+    id: number;
+  },
+): Promise<boolean> {
+  const response = await fetch(
+    `${API_ROOT}/repos/${params.owner}/${params.repo}/check-runs/${params.id}`,
+    {
+      method: "PATCH",
+      headers: apiHeaders(params.token, true),
+      body: JSON.stringify({
+        name: params.name,
+        status: params.status,
+        conclusion: params.status === "completed" ? params.conclusion : undefined,
+        output: { title: params.title, summary: params.summary },
+      }),
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
+  if (response.status === 404) return false;
+  await readJson<{ id: number }>(response, "check run update");
+  return true;
+}
 export async function createDraftPullRequest(params: {
   owner: string;
   repo: string;
@@ -101,30 +271,43 @@ export async function createDraftPullRequest(params: {
   base: string;
   token: string;
 }): Promise<{ url: string; number: number }> {
-  const response = await fetch(
-    `https://api.github.com/repos/${params.owner}/${params.repo}/pulls`,
-    {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${params.token}`,
-        accept: "application/vnd.github+json",
-        "content-type": "application/json",
-        "x-github-api-version": "2022-11-28",
-        "user-agent": "mydevtodos-runner",
-      },
-      body: JSON.stringify({
-        title: params.title,
-        body: params.body,
-        head: params.head,
-        base: params.base,
-        draft: true,
-      }),
-      signal: AbortSignal.timeout(30_000),
-    },
-  );
-  if (!response.ok) {
-    throw new Error(`draft PR failed: HTTP ${response.status}`);
-  }
-  const body = (await response.json()) as { html_url: string; number: number };
+  const response = await fetch(`${API_ROOT}/repos/${params.owner}/${params.repo}/pulls`, {
+    method: "POST",
+    headers: apiHeaders(params.token, true),
+    body: JSON.stringify({
+      title: params.title,
+      body: params.body,
+      head: params.head,
+      base: params.base,
+      draft: true,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const body = await readJson<{ html_url: string; number: number }>(response, "draft PR");
   return { url: body.html_url, number: body.number };
+}
+/** The stored id of the gate check run of one commit, so refreshes update it in place. */
+export function getGateCheckRunId(
+  storage: Storage,
+  workItemId: string,
+  headSha: string,
+): number | null {
+  const row = storage.db
+    .prepare(`SELECT check_run_id FROM gate_check_runs WHERE work_item_id = ? AND head_sha = ?`)
+    .get(workItemId, headSha) as { check_run_id: number } | undefined;
+  return row?.check_run_id ?? null;
+}
+export function saveGateCheckRunId(
+  storage: Storage,
+  workItemId: string,
+  headSha: string,
+  checkRunId: number,
+): void {
+  storage.db
+    .prepare(
+      `INSERT INTO gate_check_runs (work_item_id, head_sha, check_run_id, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(work_item_id, head_sha) DO UPDATE SET check_run_id = excluded.check_run_id`,
+    )
+    .run(workItemId, headSha, checkRunId, new Date().toISOString());
 }

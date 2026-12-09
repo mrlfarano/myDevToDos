@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import type { RunCandidate } from "@mydevtodos/core";
+import { buildAgentEnv } from "./agent-env.js";
 import { gitAuthEnv } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
 import { writePreparedClaudeConfig } from "./prepared-settings.js";
@@ -13,7 +14,7 @@ import {
   VERDICT_DETAILS_LIMIT,
 } from "./review-prompt.js";
 import { REVIEWER_DISALLOWED_TOOLS } from "./reviewer-profile.js";
-import { createDetachedWorktree, removeDetachedWorktree } from "./workspace.js";
+import { createDetachedWorktree, lockWorktree, removeDetachedWorktree } from "./workspace.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -29,11 +30,19 @@ async function git(repoRoot: string, args: string[], token: string | null): Prom
 export type CandidateCheckout = {
   path: string;
   parent: string;
-  base: string | null;
-  mergeBase: string | null;
+  base: string;
+  mergeBase: string;
   stat: string;
   diff: string | null;
 };
+
+/** The candidate cannot be reviewed as it was handed out; the run fails without a verdict. */
+export class CandidateUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CandidateUnavailableError";
+  }
+}
 
 /**
  * Fetches the candidate commit, checks it out read-only and collects the diff against
@@ -53,41 +62,55 @@ export async function prepareCandidate(
   }
   await git(repoRoot, ["cat-file", "-e", `${candidate.headSha}^{commit}`], token);
 
-  const base = candidate.base ?? null;
-  let mergeBase: string | null = null;
-  if (base) {
-    await git(repoRoot, ["fetch", "--quiet", "origin", base], token).catch(() => undefined);
-    mergeBase = await git(repoRoot, ["merge-base", candidate.headSha, `origin/${base}`], token)
-      .then((out) => out.trim() || null)
-      .catch(() => null);
+  const base = candidate.base;
+  // Without a base branch and a merge base there is no diff to judge, so the review
+  // would be a reading of the issue text. That is not evidence: fail closed.
+  if (!base) {
+    throw new CandidateUnavailableError(
+      `Candidate ${candidate.headSha} has no base branch; the diff cannot be built and the review is refused.`,
+    );
   }
-  const stat = mergeBase
-    ? await git(repoRoot, ["diff", "--stat", mergeBase, candidate.headSha], token)
-    : "";
-  let diff: string | null = mergeBase
-    ? await git(
-        repoRoot,
-        [
-          "diff",
-          "--no-color",
-          mergeBase,
-          candidate.headSha,
-          "--",
-          ".",
-          ":(exclude)package-lock.json",
-          ":(exclude)*.lock",
-        ],
-        token,
-      )
-    : "";
-  if (diff !== null && diff.length > DIFF_LIMIT_CHARS) diff = null;
+  await git(repoRoot, ["fetch", "--quiet", "origin", base], token);
+  let mergeBase: string;
+  try {
+    mergeBase = (
+      await git(repoRoot, ["merge-base", candidate.headSha, `origin/${base}`], token)
+    ).trim();
+  } catch {
+    throw new CandidateUnavailableError(
+      `No merge base found for ${candidate.headSha} and origin/${base}; the diff cannot be built and the review is refused.`,
+    );
+  }
+  if (!mergeBase) {
+    throw new CandidateUnavailableError(
+      `No merge base found for ${candidate.headSha} and origin/${base}.`,
+    );
+  }
+  const stat = await git(repoRoot, ["diff", "--stat", mergeBase, candidate.headSha], token);
+  let diff: string | null = await git(
+    repoRoot,
+    [
+      "diff",
+      "--no-color",
+      mergeBase,
+      candidate.headSha,
+      "--",
+      ".",
+      ":(exclude)package-lock.json",
+      ":(exclude)*.lock",
+    ],
+    token,
+  );
+  if (diff.length > DIFF_LIMIT_CHARS) diff = null;
 
-  const checkout = await createDetachedWorktree(repoRoot, candidate.headSha, { readOnly: true });
+  // The prepared configuration is installed first, then the tree is made read-only:
+  // a locked tree cannot receive the overlay, and a non-root runner could not start.
+  const checkout = await createDetachedWorktree(repoRoot, candidate.headSha);
   try {
     const configRoot = `${checkout.parent}/config`;
     await writePreparedClaudeConfig(configRoot);
     await overlayPreparedConfig(checkout.path, configRoot);
-    await execFileAsync("chmod", ["-R", "a-w", checkout.path]);
+    await lockWorktree(checkout.path);
   } catch (error) {
     await removeDetachedWorktree(checkout.path, checkout.parent, repoRoot);
     throw error;
@@ -102,6 +125,7 @@ export async function reviewCandidate(options: {
   candidate: RunCandidate;
   installationToken: string | null;
   maxTurns: number;
+  env?: NodeJS.ProcessEnv;
   events: { eventType: string; payload: unknown }[];
 }): Promise<{
   status: "succeeded" | "failed";
@@ -128,7 +152,7 @@ export async function reviewCandidate(options: {
       title: assignment.title,
       body: assignment.body,
       candidate,
-      baseLabel: checkout.base ?? "main",
+      baseLabel: checkout.base,
       mergeBase: checkout.mergeBase,
       stat: checkout.stat,
       diff: checkout.diff,
@@ -143,22 +167,36 @@ export async function reviewCandidate(options: {
         settingsPath,
         maxTurns: options.maxTurns,
         disallowedTools: [...REVIEWER_DISALLOWED_TOOLS],
-        env: { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR ?? configRoot },
+        // Only what the reviewer needs: model credentials and its own configuration
+        // directory. Nothing of the runner's environment, in particular no App key.
+        env: buildAgentEnv(options.env ?? process.env, {
+          CLAUDE_CONFIG_DIR: configRoot,
+          CI: "1",
+        }) as Record<string, string>,
       },
       (event: RunEvent) => options.events.push({ eventType: event.type, payload: event }),
     );
-    const finalText = reviewerText(result.events);
-    const parsed = parseVerdict(finalText);
+    // A verdict is read from the final result of a session that ended well. Text from
+    // an interrupted or failed session, or from intermediate messages, is not a verdict.
+    const finalText = result.status === "succeeded" ? reviewerText(result.events) : null;
+    const parsed = finalText === null ? null : parseVerdict(finalText);
     options.events.push({
       eventType: "review.verdict_parsed",
-      payload: { verdict: parsed, headSha: candidate.headSha },
+      payload: {
+        verdict: parsed,
+        headSha: candidate.headSha,
+        sessionStatus: result.status,
+        finalResultSeen: finalText !== null,
+      },
     });
     if (parsed === null) {
       options.events.push({
         eventType: "error",
         payload: {
           message:
-            "Reviewer reply has no VERDICT line. The gate stays closed until a reviewer submits a verdict.",
+            result.status === "succeeded"
+              ? "Reviewer reply does not end with a single VERDICT line. The gate stays closed until a reviewer submits a verdict."
+              : "Reviewer session did not finish. The gate stays closed until a reviewer submits a verdict.",
         },
       });
       return {
@@ -168,13 +206,13 @@ export async function reviewCandidate(options: {
       };
     }
     return {
-      status: result.status,
+      status: "succeeded",
       sessionId: result.sessionId,
       totalCostUsd: result.chargedCostUsd,
       verdict: {
         verdict: parsed,
         commitSha: candidate.headSha,
-        details: finalText.slice(0, VERDICT_DETAILS_LIMIT),
+        details: finalText?.slice(0, VERDICT_DETAILS_LIMIT) ?? "",
       },
     };
   } finally {
@@ -182,11 +220,9 @@ export async function reviewCandidate(options: {
   }
 }
 
-function reviewerText(events: RunEvent[]): string {
+/** The text of the session's final result, when the session produced one. */
+function reviewerText(events: RunEvent[]): string | null {
   const result = events.filter((event) => event.type === "result").pop();
   if (result && result.type === "result" && result.text.trim()) return result.text;
-  return events
-    .filter((event) => event.type === "message" && event.role === "assistant")
-    .map((event) => (event.type === "message" ? event.text : ""))
-    .join("\n");
+  return null;
 }

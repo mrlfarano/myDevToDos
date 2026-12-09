@@ -58,8 +58,32 @@ jobs:
         run: npm run check:licenses
 
       - name: DCO sign-off
-        if: github.event_name == 'pull_request'
+        # Dependabot's commits are signed by GitHub; the workflow actor says whether a
+        # pull request is Dependabot's (an author name in the commit text does not).
+        if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/check-dco.mjs
+
+  images:
+    name: Container images and Compose smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30af803 # v6.1.0
+      - name: Build both images
+        run: |
+          docker build -f docker/control-plane.Dockerfile -t mydevtodos/control-plane:ci .
+          docker build -f docker/runner.Dockerfile -t mydevtodos/runner:ci .
+      - name: Start the stack and read both health endpoints
+        run: |
+          docker compose up -d --wait
+          curl -fsS http://127.0.0.1:8080/health
+          curl -fsS http://127.0.0.1:8081/health
+          token=dev-setup-token
+          curl -fsS -H "authorization: Bearer $token" http://127.0.0.1:8080/api/v1/runners | grep -q compose-runner
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

@@ -2,39 +2,98 @@ import type { Storage } from "@mydevtodos/storage";
 import { appendEvent } from "@mydevtodos/storage";
 import { recordCiStatus } from "./gates.js";
 import { getPullRequest, upsertPullRequest } from "./github.js";
+import { sha256 } from "./ids.js";
 import { redactEventPayload } from "./redact-secrets.js";
 import { type CompleteRunPayload, completeRun } from "./runners.js";
 import { appendRunEvent, recordRunSegments } from "./runs.js";
-
+export type FinishOutcome =
+  | { ok: true; duplicate: boolean }
+  | { ok: false; error: "run_not_found" | "run_already_finished"; status: string | null };
+function storeRunEvents(storage: Storage, runId: string, payload: CompleteRunPayload): void {
+  if (!payload.events) return;
+  for (const event of payload.events) {
+    appendRunEvent(storage, runId, event.eventType, redactEventPayload(event.payload));
+  }
+  recordRunSegments(storage, runId, payload.events, payload.sessionId ?? null);
+}
+/**
+ * Stores a run result exactly once, in one transaction (T1.5).
+ *
+ * - The first result for a running run wins and is bound to a digest of its payload.
+ * - The same payload delivered again (a retry that reached the server before the
+ *   runner saw the answer) is answered as a duplicate and changes nothing.
+ * - A different or late result, after the run was marked lost or already finished,
+ *   is refused; its events are kept once as evidence and it never changes the state.
+ */
 export function finishRun(
   storage: Storage,
   runId: string,
   workItemId: string,
   payload: CompleteRunPayload,
-): void {
-  if (payload.events) {
-    for (const event of payload.events) {
-      appendRunEvent(storage, runId, event.eventType, redactEventPayload(event.payload));
+): FinishOutcome {
+  const fingerprint = sha256(JSON.stringify(payload ?? null));
+  const REJECTED_PREFIX = "rejected:";
+  storage.db.exec("BEGIN IMMEDIATE");
+  let outcome: FinishOutcome;
+  try {
+    const run = storage.db
+      .prepare(`SELECT status, result_sha256, blocked_reason, work_item_id FROM runs WHERE id = ?`)
+      .get(runId) as
+      | {
+          status: string;
+          result_sha256: string | null;
+          blocked_reason: string | null;
+          work_item_id: string;
+        }
+      | undefined;
+    if (!run || run.work_item_id !== workItemId) {
+      outcome = { ok: false, error: "run_not_found", status: null };
+    } else if (run.status !== "running") {
+      if (run.result_sha256 === fingerprint) {
+        outcome = { ok: true, duplicate: true };
+      } else {
+        // A late or conflicting result is refused. Its events are kept once as evidence
+        // (when no result was ever stored, as for a run marked lost), never applied.
+        if (!run.result_sha256) {
+          storeRunEvents(storage, runId, payload);
+          appendEvent(storage, workItemId, "run.result_rejected", {
+            runId,
+            status: run.status,
+            blockedReason: run.blocked_reason ?? null,
+          });
+          storage.db
+            .prepare(`UPDATE runs SET result_sha256 = ? WHERE id = ?`)
+            .run(`${REJECTED_PREFIX}${fingerprint}`, runId);
+        }
+        outcome = { ok: false, error: "run_already_finished", status: run.status };
+      }
+    } else {
+      storeRunEvents(storage, runId, payload);
+      if (payload.pullRequest) {
+        const existing = getPullRequest(storage, workItemId);
+        if (existing?.headSha && existing.headSha !== payload.pullRequest.headSha) {
+          recordCiStatus(storage, workItemId, payload.pullRequest.headSha, "pending");
+        }
+        upsertPullRequest(storage, {
+          workItemId,
+          number: payload.pullRequest.number,
+          url: payload.pullRequest.url,
+          headSha: payload.pullRequest.headSha,
+          branch: payload.pullRequest.branch,
+          base: payload.pullRequest.base ?? null,
+        });
+        appendEvent(storage, workItemId, "pull_request.linked", {
+          url: payload.pullRequest.url,
+          headSha: payload.pullRequest.headSha,
+        });
+      }
+      completeRun(storage, runId, payload, fingerprint);
+      outcome = { ok: true, duplicate: false };
     }
-    recordRunSegments(storage, runId, payload.events, payload.sessionId ?? null);
+    storage.db.exec("COMMIT");
+  } catch (error) {
+    storage.db.exec("ROLLBACK");
+    throw error;
   }
-  if (payload.pullRequest) {
-    const existing = getPullRequest(storage, workItemId);
-    if (existing?.headSha && existing.headSha !== payload.pullRequest.headSha) {
-      recordCiStatus(storage, workItemId, payload.pullRequest.headSha, "pending");
-    }
-    upsertPullRequest(storage, {
-      workItemId,
-      number: payload.pullRequest.number,
-      url: payload.pullRequest.url,
-      headSha: payload.pullRequest.headSha,
-      branch: payload.pullRequest.branch,
-      base: payload.pullRequest.base ?? null,
-    });
-    appendEvent(storage, workItemId, "pull_request.linked", {
-      url: payload.pullRequest.url,
-      headSha: payload.pullRequest.headSha,
-    });
-  }
-  completeRun(storage, runId, payload);
+  return outcome;
 }

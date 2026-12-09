@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# T1.8: POST /api/v1/github/installation-token with runner auth (503 until App env is set).
+# T1.8: the GitHub App check on the deployed control plane.
+# POST /api/v1/github/app-check with the operator token: 503 until the App environment
+# is set, 200 once an installation token can be minted (the token itself is never
+# returned by this route and nothing is written to disk).
+# EXPECT_INSTALLATION_TOKEN=503 (default) or 200.
 set -euo pipefail
-HOST="${MDT_DEPLOY_HOST:-la@192.168.50.3}"
+HOST="${MDT_DEPLOY_HOST:-hammer}"
 EXPECT="${EXPECT_INSTALLATION_TOKEN:-503}"
 
 ssh "$HOST" "bash -lc 'bash -s'" <<REMOTE
@@ -12,24 +16,20 @@ set -a
 source "\$ROOT/.env"
 set +a
 BASE="http://127.0.0.1:\${PORT:-9080}"
-RUN_TOKEN="installation-smoke-\$(date +%s)"
-curl -fsS -X POST "\${BASE}/api/v1/runners/register" \
-  -H "authorization: Bearer \${MDT_RUNNER_SETUP_TOKEN}" \
-  -H 'content-type: application/json' \
-  -d "{\"name\":\"installation-smoke\",\"token\":\"\${RUN_TOKEN}\"}" >/dev/null
-CODE=\$(curl -sS -o /tmp/mdt-inst.json -w '%{http_code}' -X POST "\${BASE}/api/v1/github/installation-token" \
-  -H "authorization: Bearer \${RUN_TOKEN}")
-BODY=\$(cat /tmp/mdt-inst.json)
+BODY=\$(curl -sS -w '\n%{http_code}' -X POST "\${BASE}/api/v1/github/app-check" \
+  -H "authorization: Bearer \${MDT_RUNNER_SETUP_TOKEN}")
+CODE=\$(printf '%s' "\$BODY" | tail -n1)
+TEXT=\$(printf '%s' "\$BODY" | head -n1)
 if [ "\$CODE" != "${EXPECT}" ]; then
-  echo "expected HTTP ${EXPECT}, got \$CODE: \$BODY" >&2
+  echo "expected HTTP ${EXPECT}, got \$CODE: \$TEXT" >&2
   exit 1
 fi
-if [ "${EXPECT}" = "503" ] && echo "\$BODY" | grep -q github_app_not_configured; then
+if [ "${EXPECT}" = "503" ] && printf '%s' "\$TEXT" | grep -q github_app_not_configured; then
   echo "installation-token-smoke: ok (503 github_app_not_configured)"
-elif [ "${EXPECT}" = "200" ] && echo "\$BODY" | grep -q '"token"'; then
-  echo "installation-token-smoke: ok (200 token minted, value redacted)"
+elif [ "${EXPECT}" = "200" ] && printf '%s' "\$TEXT" | grep -q '"expiresAt"'; then
+  echo "installation-token-smoke: ok (200 installation token minted for the check, value not returned)"
 else
-  echo "unexpected body for ${EXPECT}: \$BODY" >&2
+  echo "unexpected body for ${EXPECT}: \$TEXT" >&2
   exit 1
 fi
 REMOTE

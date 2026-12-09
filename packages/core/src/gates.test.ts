@@ -1,13 +1,14 @@
 import { type PipelineV0, parsePipelineYaml } from "@mydevtodos/pipeline";
 import { openStorage } from "@mydevtodos/storage";
 import { describe, expect, it } from "vitest";
-import { canLeaveVerify, recordCiStatus, recordVerdict } from "./gates.js";
+import { canLeaveVerify, getReviewerVerdict, recordCiStatus, recordVerdict } from "./gates.js";
 import {
   evaluateCiChecks,
   getCiChecksForHead,
   isRequiredCiCheckName,
   refreshCiCacheFromChecks,
 } from "./github.js";
+import { sha256 } from "./ids.js";
 import { type IssueSnapshot, ingestIssueSnapshot } from "./store.js";
 
 const PIPELINE: PipelineV0 = (() => {
@@ -140,9 +141,9 @@ describe("verify gate", () => {
     storage.db
       .prepare(
         `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
-         VALUES (?, 'github', '10', 't', 'b', 'x', 'verify', 'x', 0, datetime('now'))`,
+         VALUES (?, 'github', '10', 't', 'criteria', ?, 'verify', ?, 0, datetime('now'))`,
       )
-      .run(id);
+      .run(id, sha256("criteria"), sha256("criteria"));
     storage.db
       .prepare(
         `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
@@ -166,6 +167,44 @@ describe("verify gate", () => {
       observedAt: "2026-12-08T12:01:00.000Z",
     });
     expect(result.action).toBe("review_entered");
+    storage.db.close();
+  });
+
+  it("does not open the gate with a verdict that judged older criteria", () => {
+    // A verdict is bound to the acceptance criteria it judged. Once the issue text
+    // changes, the authorization is stale and the verdict no longer counts.
+    const storage = openStorage(":memory:");
+    const id = "github:11";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '11', 't', 'v1', ?, 'verify', ?, 0, datetime('now'))`,
+      )
+      .run(id, sha256("v1"), sha256("v1"));
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 2, 'u', 'abc', 'b', datetime('now'))`,
+      )
+      .run(id);
+    recordCiStatus(storage, id, "abc", "success");
+    recordVerdict(storage, id, "abc", "reviewer", "pass", "r");
+    expect(canLeaveVerify(storage, id).allowed).toBe(true);
+    expect(getReviewerVerdict(storage, id, "abc")?.current).toBe(true);
+    ingestIssueSnapshot(storage, PIPELINE, {
+      host: "github",
+      hostId: "11",
+      title: "t",
+      body: "v2 with a new criterion",
+      labels: ["agent:delegate", "stage:verify"],
+      observedAt: "2026-12-08T12:00:00.000Z",
+    });
+    const gate = canLeaveVerify(storage, id);
+    expect(gate.allowed).toBe(false);
+    if (gate.allowed) throw new Error("gate should be closed");
+    expect(gate.missing).toContain("independent_verdict");
+    expect(gate.missing).toContain("authorization");
+    expect(getReviewerVerdict(storage, id, "abc")?.current).toBe(false);
     storage.db.close();
   });
 });

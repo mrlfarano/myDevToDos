@@ -8,11 +8,19 @@ import {
 } from "./github.js";
 import {
   createInstallationAccessToken,
+  getPullRequestHead,
+  githubActionsSuitesCompleted,
   listCommitCheckRuns,
+  listCommitCheckSuites,
+  type PullRequestHead,
   readGitHubAppConfigFromEnv,
 } from "./github-app.js";
-import { publishGateCheck } from "./github-check.js";
+import { gateDetail, publishGateCheck } from "./github-check.js";
+import { newRunId } from "./ids.js";
+import { roleForStage } from "./pipeline.js";
+import { getActivePipeline } from "./pipeline-state.js";
 import { redactSecrets } from "./redact-secrets.js";
+import { getRunByStageEntry, getWorkItem } from "./store.js";
 
 async function githubToken(): Promise<string | null> {
   const app = readGitHubAppConfigFromEnv();
@@ -23,7 +31,6 @@ async function githubToken(): Promise<string | null> {
   const pat = process.env.GITHUB_TOKEN;
   return pat && pat.length > 0 ? pat : null;
 }
-
 /**
  * What the `mydevtodos/gates` check says about the current head: success when the gate
  * would open, failure when evidence on this head already failed, pending while it is missing.
@@ -35,74 +42,209 @@ export function gateConclusion(
   if (canLeaveVerify(storage, workItemId).allowed) return "success";
   const pr = getPullRequest(storage, workItemId);
   if (!pr?.headSha) return "pending";
-  if (getReviewerVerdict(storage, workItemId, pr.headSha)?.verdict === "fail") return "failure";
+  if (getReviewerVerdict(storage, workItemId, pr.headSha)?.verdict === "fail") {
+    return "failure";
+  }
   if (evaluateCiChecks(getCiChecksForHead(storage, workItemId, pr.headSha)) === "failure") {
     return "failure";
   }
   return "pending";
 }
-
-export async function syncCiForWorkItem(storage: Storage, workItemId: string): Promise<void> {
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+function syncFailure(storage: Storage, workItemId: string, headSha: string, error: unknown): void {
+  // A failed read must neither block the caller (the verdict is already stored)
+  // nor replace the cached CI status. The next sync or run completion retries.
+  appendEvent(storage, workItemId, "ci.sync_failed", {
+    headSha,
+    message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 500),
+  });
+}
+/**
+ * Brings the stored pull request head in line with GitHub and, when the head moved,
+ * sends an item that was already in Review back to Verify and queues a review of the
+ * new commit (T1.15 acc #3). Returns true when the stored head changed.
+ */
+export function reconcilePullRequestHead(
+  storage: Storage,
+  workItemId: string,
+  stored: { headSha: string | null; number: number | null },
+  current: PullRequestHead,
+): boolean {
+  if (!current.headSha || current.headSha === stored.headSha) return false;
+  storage.db.exec("BEGIN IMMEDIATE");
+  let moved = false;
+  try {
+    const again = getPullRequest(storage, workItemId);
+    // Another pass may have recorded the same or a newer head in the meantime.
+    if (again && again.headSha === stored.headSha) {
+      const now = new Date().toISOString();
+      storage.db
+        .prepare(
+          `UPDATE pull_requests SET head_sha = ?, branch = COALESCE(?, branch), base = COALESCE(?, base), updated_at = ?
+           WHERE work_item_id = ?`,
+        )
+        .run(current.headSha, current.headRef, current.baseRef, now, workItemId);
+      recordCiStatus(storage, workItemId, current.headSha, "pending");
+      appendEvent(storage, workItemId, "pull_request.head_changed", {
+        from: stored.headSha,
+        to: current.headSha,
+        pullRequestNumber: current.number,
+        by: "github_sync",
+      });
+      const item = getWorkItem(storage, workItemId);
+      if (item?.stageKey?.toLowerCase() === "review") {
+        storage.db
+          .prepare(`UPDATE work_items SET stage_key = 'verify', updated_at = ? WHERE id = ?`)
+          .run(now, workItemId);
+        appendEvent(storage, workItemId, "work_item.stage_entered", {
+          stageKey: "verify",
+          previousStage: "review",
+          bodySha256: item.bodySha256,
+          reason: "pull_request_head_changed",
+        });
+      }
+      queueReviewerRun(storage, workItemId, current.headSha);
+      moved = true;
+    }
+    storage.db.exec("COMMIT");
+  } catch (error) {
+    storage.db.exec("ROLLBACK");
+    throw error;
+  }
+  return moved;
+}
+/**
+ * Queues a reviewer run for one commit when the Verify stage has an agent role and the
+ * item is still authorized. One run per item and commit; repeats are ignored.
+ */
+export function queueReviewerRun(
+  storage: Storage,
+  workItemId: string,
+  headSha: string,
+): string | null {
+  const pipeline = getActivePipeline(storage);
+  if (!pipeline) return null;
+  const role = roleForStage(pipeline, "verify");
+  if (!role) return null;
+  const item = getWorkItem(storage, workItemId);
+  if (!item || item.delegateBodySha256 === null || item.authorizationStale) return null;
+  const stageEntryKey = `${workItemId}:verify:${headSha}`;
+  if (getRunByStageEntry(storage, stageEntryKey)) return null;
+  const runId = newRunId();
+  const timestamp = new Date().toISOString();
+  storage.db
+    .prepare(
+      `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, runner_id, blocked_reason, created_at, updated_at)
+       VALUES (?, ?, 'verify', ?, ?, 'queued', NULL, NULL, ?, ?)`,
+    )
+    .run(runId, workItemId, stageEntryKey, role, timestamp, timestamp);
+  appendEvent(storage, workItemId, "run.queued", {
+    runId,
+    stageKey: "verify",
+    stageEntryKey,
+    role,
+    reason: "pull_request_head_changed",
+    headSha,
+  });
+  return runId;
+}
+/**
+ * Re-reads CI for one item from GitHub: the current pull request head, the check
+ * suites and every check run of that head, then refreshes the gate check. Only the
+ * head GitHub reports now is evaluated and published.
+ */
+export async function syncCiForWorkItem(
+  storage: Storage,
+  workItemId: string,
+  options: { token?: string | null } = {},
+): Promise<void> {
   const owner = process.env.GITHUB_OWNER;
   const repo = process.env.GITHUB_REPO;
   const pr = getPullRequest(storage, workItemId);
-  if (!owner || !repo || !pr?.headSha) return;
-  const token = await githubToken();
+  const storedHead = pr?.headSha;
+  if (!owner || !repo || !pr || !storedHead) return;
+  const token = options.token !== undefined ? options.token : await githubToken();
   if (!token) return;
+  let headSha: string = storedHead;
+  if (pr.number !== null && pullRequestInRepo(pr, owner, repo)) {
+    let current: PullRequestHead | null;
+    try {
+      current = await getPullRequestHead({ owner, repo, number: pr.number, token });
+    } catch (error) {
+      // Without GitHub's answer the stored head cannot be confirmed as the current one.
+      syncFailure(storage, workItemId, storedHead, `pull request head: ${describe(error)}`);
+      return;
+    }
+    if (current?.headSha && reconcilePullRequestHead(storage, workItemId, pr, current)) {
+      headSha = current.headSha;
+    }
+  }
   let checks: Awaited<ReturnType<typeof listCommitCheckRuns>>;
+  let suitesCompleted: boolean | undefined;
   try {
-    checks = await listCommitCheckRuns({ owner, repo, ref: pr.headSha, token });
+    checks = await listCommitCheckRuns({ owner, repo, ref: headSha, token });
+    // The suites say whether GitHub Actions finished creating its jobs. They are only
+    // worth a second read when the runs already seen look complete.
+    if (evaluateCiChecks(checks) !== "failure" && checks.every((c) => c.conclusion !== null)) {
+      const suites = await listCommitCheckSuites({ owner, repo, ref: headSha, token });
+      suitesCompleted = githubActionsSuitesCompleted(suites);
+    }
   } catch (error) {
-    // A failed read must neither block the caller (the verdict is already stored)
-    // nor replace the cached CI status. The next sync or run completion retries.
-    appendEvent(storage, workItemId, "ci.sync_failed", {
-      headSha: pr.headSha,
-      message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 500),
-    });
+    syncFailure(storage, workItemId, headSha, error);
     return;
   }
-  refreshCiCacheFromChecks(storage, workItemId, pr.headSha, checks);
+  // A head that moved again during the reads is handled by the next pass.
+  if (getPullRequest(storage, workItemId)?.headSha !== headSha) return;
+  refreshCiCacheFromChecks(storage, workItemId, headSha, checks, { suitesCompleted });
   if (!pullRequestInRepo(pr, owner, repo)) return;
   await publishGateCheck({
     owner,
     repo,
-    headSha: pr.headSha,
+    headSha,
     conclusion: gateConclusion(storage, workItemId),
+    storage,
+    workItemId,
+    detail: gateDetail(storage, workItemId),
   }).catch(() => undefined);
 }
-
 /** Gate checks are published only for pull requests of the repository being served. */
 export function pullRequestInRepo(pr: { url: string }, owner: string, repo: string): boolean {
   const host = process.env.GITHUB_HOST ?? "github.com";
   return pr.url.replace(/^https:\/\//, "").startsWith(`${host}/${owner}/${repo}/pull/`);
 }
-
-export function listVerifyWorkItemIds(storage: Storage): string[] {
+/** Items the gate still speaks about: waiting in Verify, or in Review where a new push sends them back. */
+export function listGateWorkItemIds(storage: Storage): string[] {
   return (
     storage.db
       .prepare(
         `SELECT w.id FROM work_items w
          JOIN pull_requests p ON p.work_item_id = w.id
-         WHERE lower(w.stage_key) = 'verify'`,
+         WHERE lower(w.stage_key) IN ('verify', 'review') AND w.archived = 0`,
       )
       .all() as { id: string }[]
   ).map((row) => row.id);
 }
-
+/** @deprecated Renamed: Review items are reconciled too. Use `listGateWorkItemIds`. */
+export const listVerifyWorkItemIds = listGateWorkItemIds;
 /**
- * Re-reads CI for every item waiting in Verify. Until webhooks exist (T5.4) this is
+ * Re-reads CI for every item the gate is tracking. Until webhooks exist (T5.4) this is
  * what keeps the gate check current when CI concludes after the last run event.
  */
-export async function resyncVerifyItems(storage: Storage): Promise<number> {
+export async function resyncGateItems(
+  storage: Storage,
+  options: { token?: string | null } = {},
+): Promise<number> {
   const owner = process.env.GITHUB_OWNER;
   const repo = process.env.GITHUB_REPO;
   if (!owner || !repo) return 0;
-  const token = await githubToken();
+  const token = options.token !== undefined ? options.token : await githubToken();
   if (!token) return 0;
   let synced = 0;
-  for (const workItemId of listVerifyWorkItemIds(storage)) {
+  for (const workItemId of listGateWorkItemIds(storage)) {
     try {
-      await syncCiForWorkItem(storage, workItemId);
+      await syncCiForWorkItem(storage, workItemId, { token });
       synced += 1;
     } catch {
       // one failing item must not stop the others
@@ -110,7 +252,8 @@ export async function resyncVerifyItems(storage: Storage): Promise<number> {
   }
   return synced;
 }
-
+/** @deprecated Renamed. Use `resyncGateItems`. */
+export const resyncVerifyItems = resyncGateItems;
 export async function publishGateIfReviewEntered(
   storage: Storage,
   workItemId: string,
@@ -125,11 +268,16 @@ export async function publishGateIfReviewEntered(
   if (!pullRequestInRepo(pr, owner, repo)) return;
   const gate = canLeaveVerify(storage, workItemId);
   if (!gate.allowed) return;
-  await publishGateCheck({ owner, repo, headSha: pr.headSha, conclusion: "success" }).catch(
-    () => undefined,
-  );
+  await publishGateCheck({
+    owner,
+    repo,
+    headSha: pr.headSha,
+    conclusion: "success",
+    storage,
+    workItemId,
+    detail: gateDetail(storage, workItemId),
+  }).catch(() => undefined);
 }
-
 export async function invalidateCiOnHeadChange(
   storage: Storage,
   workItemId: string,

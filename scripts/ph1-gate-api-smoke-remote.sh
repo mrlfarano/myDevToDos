@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# T1.15 acceptance 1 and 2 against a running control plane, without a runner:
-# an item may only leave Verify with CI success and an independent verdict for the
-# same commit, and operator routes refuse callers without the setup token.
+# T1.15 acceptance 1 and 2 against a running control plane, with a simulated reviewer
+# runner: an item may only leave Verify with CI success and an independent verdict for
+# the same commit, and operator routes refuse callers without the setup token.
 #
 # Needs:   MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN, MDT_REVIEWER_SETUP_TOKEN
 # Optional: MDT_SMOKE_LIVE_CI=1
@@ -9,6 +9,9 @@
 #   checks, so the smoke then uses a real commit and waits for its CI to conclude.
 #   MDT_REPO_ROOT (checkout whose HEAD is the commit; default .),
 #   MDT_SMOKE_CI_WAIT seconds (480).
+#
+# The reviewer identity lasts for this run only: a random token, revoked at the end.
+# The smoke card is archived at the end, so the board keeps only real work.
 set -euo pipefail
 
 BASE="${MDT_CONTROL_PLANE_URL:-}"
@@ -22,7 +25,8 @@ BASE="${BASE%/}"
 LIVE_CI="${MDT_SMOKE_LIVE_CI:-0}"
 HOST_ID="${HOST_ID:-$((9100 + RANDOM % 800))}"
 WORK="github:${HOST_ID}"
-REV_TOKEN="ph1-gate-smoke-${HOST_ID}-$$"
+REV_TOKEN="$(openssl rand -hex 32)"
+RUNNER_ID=""
 # The seeded pull request uses an URL outside the served repository on purpose: the
 # control plane publishes gate checks only for its own pull requests, so a smoke
 # never leaves a check run on the real commit.
@@ -35,12 +39,22 @@ PR_URL="https://github.com/example/pull/900"
 
 operator() { echo "authorization: Bearer ${SETUP}"; }
 reviewer_setup() { echo "authorization: Bearer ${REV_SETUP}"; }
+reviewer() { echo "authorization: Bearer ${REV_TOKEN}"; }
 json() { curl -fsS -H 'content-type: application/json' "$@"; }
 post_issue() { # $1: stage label; operator routes need the setup token
   json -X POST "${BASE}/api/v1/integrations/github/issues" -H "$(operator)" \
     -d "{\"host\":\"github\",\"hostId\":\"${HOST_ID}\",\"title\":\"PH1 gate smoke\",\"body\":\"Criteria\",\"labels\":[\"agent:delegate\",\"$1\"]}"
 }
 gate() { json "${BASE}/api/v1/work-items/${WORK}/gate"; }
+
+cleanup() {
+  # Best effort: the card leaves the board and the reviewer identity stops working.
+  curl -s -o /dev/null -X POST "${BASE}/api/v1/work-items/${WORK}/archive" -H "$(operator)" || true
+  if [ -n "$RUNNER_ID" ]; then
+    curl -s -o /dev/null -X DELETE "${BASE}/api/v1/runners/${RUNNER_ID}" -H "$(operator)" || true
+  fi
+}
+trap cleanup EXIT
 
 curl -fsS "${BASE}/health" >/dev/null
 
@@ -80,12 +94,26 @@ if [ "$LIVE_CI" != "1" ]; then
   [[ "$code" == "200" ]] || { echo "gates/ci answered ${code}, expected 200" >&2; exit 1; }
 fi
 
-json -X POST "${BASE}/api/v1/runners/register" -H "$(reviewer_setup)" \
-  -d "{\"name\":\"ph1-gate-smoke-rev-${HOST_ID}\",\"token\":\"${REV_TOKEN}\",\"runnerRole\":\"reviewer\"}" >/dev/null
-
-# A reviewer with its own credential records the verdict for this commit.
-json -X POST "${BASE}/api/v1/verdicts" -H "authorization: Bearer ${REV_TOKEN}" \
-  -d "{\"workItemId\":\"${WORK}\",\"commitSha\":\"${HEAD_SHA}\",\"verdict\":\"pass\",\"details\":\"smoke\"}" >/dev/null
+# A reviewer runner with its own credential claims the reviewer run queued for Verify
+# and delivers its verdict with the run result (T1.16), bound to the candidate commit.
+RUNNER_ID="$(json -X POST "${BASE}/api/v1/runners/register" -H "$(reviewer_setup)" \
+  -d "{\"name\":\"ph1-gate-smoke-rev-${HOST_ID}\",\"token\":\"${REV_TOKEN}\",\"runnerRole\":\"reviewer\"}" | jq -r .runnerId)"
+assignment="$(json -X POST "${BASE}/api/v1/runners/heartbeat" -H "$(reviewer)" -d '{}')"
+[[ "$(echo "$assignment" | jq -r '.assignment.workItemId')" == "$WORK" ]] || {
+  echo "reviewer run was not handed out: $assignment" >&2
+  exit 1
+}
+[[ "$(echo "$assignment" | jq -r '.assignment.candidate.headSha')" == "$HEAD_SHA" ]] || {
+  echo "handed-out candidate differs from the seeded commit: $assignment" >&2
+  exit 1
+}
+RUN_ID="$(echo "$assignment" | jq -r .assignment.runId)"
+completed="$(json -X POST "${BASE}/api/v1/runs/${RUN_ID}/complete" -H "$(reviewer)" \
+  -d "{\"status\":\"succeeded\",\"sessionId\":\"smoke\",\"totalCostUsd\":0,\"headSha\":\"${HEAD_SHA}\",\"branch\":\"mdt/smoke\",\"workspacePath\":null,\"events\":[{\"eventType\":\"message\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"text\":\"Smoke reviewer.\"}}],\"verdict\":{\"verdict\":\"pass\",\"commitSha\":\"${HEAD_SHA}\",\"details\":\"smoke\"}}")"
+[[ "$(echo "$completed" | jq -r '.verdict.accepted // empty')" == "true" ]] || {
+  echo "verdict was not accepted: $completed" >&2
+  exit 1
+}
 
 if [ "$LIVE_CI" = "1" ]; then
   # The verdict triggers a CI read from GitHub for this commit. Wait until every
@@ -105,8 +133,15 @@ fi
 entered="$(post_issue stage:review)"
 if ! echo "$entered" | grep -q review_entered; then
   echo "expected review_entered, got: $entered" >&2
-  echo "gate: $(gate | jq -c '{gate, ciChecks: [.ciChecks[] | {name, conclusion, app: .app.slug}], verdict: (.verdict | if . then {verdict, commitSha} else null end)}')" >&2
+  echo "gate: $(gate | jq -c '{gate, ciChecks: [.ciChecks[] | {name, conclusion, app: .app.slug}], verdict: (.verdict | if . then {verdict, commitSha, current} else null end)}')" >&2
   exit 1
 fi
 
-echo "ph1-gate-api-smoke-remote: ok (work item ${WORK}, commit ${HEAD_SHA:0:12})"
+# The identity is gone afterwards: the revoked reviewer cannot act again.
+revoked="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/v1/runners/heartbeat" -H "$(reviewer)" -d '{}')"
+[[ "$revoked" == "401" ]] || { echo "revoked reviewer still answered ${revoked}, expected 401" >&2; exit 1; }
+archived="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/v1/work-items/${WORK}/archive" -H "$(operator)")"
+[[ "$archived" == "200" ]] || { echo "archive answered ${archived}, expected 200" >&2; exit 1; }
+RUNNER_ID=""
+
+echo "ph1-gate-api-smoke-remote: ok (work item ${WORK}, commit ${HEAD_SHA:0:12}; card archived, reviewer revoked)"

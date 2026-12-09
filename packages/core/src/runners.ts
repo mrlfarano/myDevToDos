@@ -1,10 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendEvent, type Storage } from "@mydevtodos/storage";
-
 export function hashRunnerToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
-
 export type RunnerRow = {
   id: string;
   name: string;
@@ -12,56 +10,129 @@ export type RunnerRow = {
   revoked: boolean;
   lastSeenAt: string | null;
 };
-
+/** A registration the registry refuses; `code` is returned to the runner as the error. */
+export class RunnerRegistrationError extends Error {
+  constructor(readonly code: "role_mismatch" | "runner_revoked") {
+    super(code);
+    this.name = "RunnerRegistrationError";
+  }
+}
+const RUNNER_COLUMNS = "id, name, revoked, last_seen_at, runner_role";
+type RunnerRecord = {
+  id: string;
+  name: string;
+  revoked: number;
+  last_seen_at: string | null;
+  runner_role: string;
+};
+function toRow(record: RunnerRecord): RunnerRow {
+  return {
+    id: record.id,
+    name: record.name,
+    runnerRole: record.runner_role ?? "implementer",
+    revoked: record.revoked === 1,
+    lastSeenAt: record.last_seen_at,
+  };
+}
+/**
+ * Registers a runner or resumes the one that already holds this token or name.
+ *
+ * - Same token, same role: the runner restarted and resumes (a restart must not be
+ *   locked out by its own earlier registration).
+ * - Same token, other role, or the token was revoked: refused.
+ * - Same name and role, new token: the runner re-registers with a fresh token.
+ */
 export function registerRunner(
   storage: Storage,
   name: string,
   token: string,
   runnerRole = "implementer",
 ): RunnerRow {
-  const id = randomUUID();
   const tokenHash = hashRunnerToken(token);
   const now = new Date().toISOString();
-  storage.db
+  const byToken = storage.db
+    .prepare(`SELECT ${RUNNER_COLUMNS} FROM runners WHERE token_hash = ?`)
+    .get(tokenHash) as RunnerRecord | undefined;
+  if (byToken) {
+    if (byToken.runner_role !== runnerRole) throw new RunnerRegistrationError("role_mismatch");
+    if (byToken.revoked === 1) throw new RunnerRegistrationError("runner_revoked");
+    storage.db.prepare(`UPDATE runners SET last_seen_at = ? WHERE id = ?`).run(now, byToken.id);
+    return { ...toRow(byToken), lastSeenAt: now };
+  }
+  const byName = storage.db
     .prepare(
-      `INSERT INTO runners (id, name, token_hash, revoked, last_seen_at, runner_role)
-       VALUES (?, ?, ?, 0, ?, ?)`,
+      `SELECT ${RUNNER_COLUMNS} FROM runners WHERE name = ? AND runner_role = ?
+       ORDER BY last_seen_at DESC LIMIT 1`,
     )
-    .run(id, name, tokenHash, now, runnerRole);
+    .get(name, runnerRole) as RunnerRecord | undefined;
+  const id = byName?.id ?? randomUUID();
+  if (byName) {
+    storage.db
+      .prepare(`UPDATE runners SET token_hash = ?, revoked = 0, last_seen_at = ? WHERE id = ?`)
+      .run(tokenHash, now, id);
+  } else {
+    storage.db
+      .prepare(
+        `INSERT INTO runners (id, name, token_hash, revoked, last_seen_at, runner_role)
+         VALUES (?, ?, ?, 0, ?, ?)`,
+      )
+      .run(id, name, tokenHash, now, runnerRole);
+  }
   return { id, name, runnerRole, revoked: false, lastSeenAt: now };
 }
-
 export function authenticateRunner(storage: Storage, token: string): RunnerRow | null {
   const tokenHash = hashRunnerToken(token);
   const row = storage.db
-    .prepare(
-      `SELECT id, name, revoked, last_seen_at, runner_role FROM runners WHERE token_hash = ?`,
-    )
-    .get(tokenHash) as
-    | {
-        id: string;
-        name: string;
-        revoked: number;
-        last_seen_at: string | null;
-        runner_role: string;
-      }
-    | undefined;
+    .prepare(`SELECT ${RUNNER_COLUMNS} FROM runners WHERE token_hash = ?`)
+    .get(tokenHash) as RunnerRecord | undefined;
   if (!row || row.revoked === 1) return null;
-  return {
-    id: row.id,
-    name: row.name,
-    runnerRole: row.runner_role ?? "implementer",
-    revoked: false,
-    lastSeenAt: row.last_seen_at,
-  };
+  return toRow(row);
 }
-
+export function getRunner(storage: Storage, runnerId: string): RunnerRow | null {
+  const row = storage.db
+    .prepare(`SELECT ${RUNNER_COLUMNS} FROM runners WHERE id = ?`)
+    .get(runnerId) as RunnerRecord | undefined;
+  return row ? toRow(row) : null;
+}
+export type RunnerListItem = RunnerRow & { activeRuns: number };
+export function listRunners(storage: Storage): RunnerListItem[] {
+  const rows = storage.db
+    .prepare(
+      `SELECT r.id, r.name, r.revoked, r.last_seen_at, r.runner_role,
+              (SELECT COUNT(*) FROM runs x WHERE x.runner_id = r.id AND x.status = 'running') AS active_runs
+       FROM runners r ORDER BY r.name ASC`,
+    )
+    .all() as (RunnerRecord & { active_runs: number })[];
+  return rows.map((row) => ({ ...toRow(row), activeRuns: row.active_runs }));
+}
+/** Revokes a runner: its token stops working and its running runs fail with a trace. */
+export function revokeRunner(
+  storage: Storage,
+  runnerId: string,
+): { revoked: boolean; failedRuns: string[] } | null {
+  const runner = getRunner(storage, runnerId);
+  if (!runner) return null;
+  const now = new Date().toISOString();
+  storage.db.prepare(`UPDATE runners SET revoked = 1 WHERE id = ?`).run(runnerId);
+  const running = storage.db
+    .prepare(`SELECT id, work_item_id FROM runs WHERE runner_id = ? AND status = 'running'`)
+    .all(runnerId) as { id: string; work_item_id: string }[];
+  for (const run of running) {
+    storage.db
+      .prepare(
+        `UPDATE runs SET status = 'failed', blocked_reason = 'runner_revoked', updated_at = ?
+         WHERE id = ? AND status = 'running'`,
+      )
+      .run(now, run.id);
+    appendEvent(storage, run.work_item_id, "run.revoked", { runId: run.id, runnerId });
+  }
+  return { revoked: true, failedRuns: running.map((run) => run.id) };
+}
 export function touchRunner(storage: Storage, runnerId: string): void {
   storage.db
     .prepare(`UPDATE runners SET last_seen_at = ? WHERE id = ?`)
     .run(new Date().toISOString(), runnerId);
 }
-
 /** The commit a reviewer run must judge: the head of the item's draft pull request. */
 export type RunCandidate = {
   headSha: string;
@@ -70,7 +141,6 @@ export type RunCandidate = {
   branch: string | null;
   base: string | null;
 };
-
 export type RunAssignment = {
   runId: string;
   workItemId: string;
@@ -80,14 +150,13 @@ export type RunAssignment = {
   hostId: string;
   title: string;
   body: string;
+  /** The criteria the maintainer authorized; a verdict is bound to it. */
+  criteriaSha256: string;
   candidate: RunCandidate | null;
 };
-
 /** A runner that missed this many milliseconds of heartbeats is treated as gone. */
 export const DEFAULT_RUNNER_LEASE_MS = 90_000;
-
 export const MIN_RUNNER_LEASE_MS = 10_000;
-
 export function resolveRunnerLeaseMs(): number {
   const raw = process.env.MDT_RUNNER_LEASE_MS?.trim();
   if (!raw) return DEFAULT_RUNNER_LEASE_MS;
@@ -96,12 +165,10 @@ export function resolveRunnerLeaseMs(): number {
   // Below the floor a runner would be declared lost between two heartbeats.
   return Math.max(MIN_RUNNER_LEASE_MS, parsed);
 }
-
 /** The registry time of a runner that has not heartbeated for `leaseMs`. */
 export function leaseCutoff(leaseMs: number, now: number = Date.now()): string {
   return new Date(now - leaseMs).toISOString();
 }
-
 /**
  * Fails runs still marked `running` whose runner stopped heartbeating (lease plus
  * heartbeat, T1.5). A run whose runner died would otherwise block its item forever.
@@ -115,7 +182,7 @@ export function expireLostRuns(
     .prepare(
       `SELECT r.id, r.work_item_id FROM runs r
        JOIN runners ru ON ru.id = r.runner_id
-       WHERE r.status = 'running' AND ru.last_seen_at < ?`,
+       WHERE r.status = 'running' AND (ru.last_seen_at < ? OR ru.revoked = 1)`,
     )
     .all(leaseCutoff(leaseMs, now)) as { id: string; work_item_id: string }[];
   const markLost = storage.db.prepare(
@@ -133,19 +200,59 @@ export function expireLostRuns(
   }
   return stale.map((row) => row.id);
 }
-
+/** Why a queued run may no longer be handed out; `null` when it may. */
+export type ClaimBlockReason =
+  | "item_archived"
+  | "item_left_stage"
+  | "authorization_revoked"
+  | "authorization_stale";
+type ClaimableItem = {
+  stage_key: string | null;
+  delegate_body_sha256: string | null;
+  authorization_stale: number;
+  archived: number;
+};
+/**
+ * Authorization is checked when a run is queued and again when it is claimed: the
+ * maintainer may have removed the label or edited the issue while the run waited.
+ */
+export function claimBlockReason(item: ClaimableItem, runStage: string): ClaimBlockReason | null {
+  if (item.archived === 1) return "item_archived";
+  if (item.stage_key === null || item.stage_key.toLowerCase() !== runStage.toLowerCase()) {
+    return "item_left_stage";
+  }
+  if (item.delegate_body_sha256 === null) return "authorization_revoked";
+  if (item.authorization_stale === 1) return "authorization_stale";
+  return null;
+}
+function failAtClaim(storage: Storage, run: RunAssignment, reason: ClaimBlockReason): void {
+  const now = new Date().toISOString();
+  const result = storage.db
+    .prepare(
+      `UPDATE runs SET status = 'failed', blocked_reason = ?, updated_at = ?
+       WHERE id = ? AND status = 'queued'`,
+    )
+    .run(reason, now, run.runId);
+  if (result.changes === 1) {
+    appendEvent(storage, run.workItemId, "run.blocked_at_claim", {
+      runId: run.runId,
+      stageKey: run.stageKey,
+      reason,
+    });
+  }
+}
 /**
  * Hands out the oldest queued run that fits the runner's role. A reviewer run is
- * only handed out once the item has a candidate commit to review.
+ * only handed out once the item has a candidate commit to review. A run whose item
+ * lost its authorization or left its stage while waiting is failed, not handed out.
  */
 export function claimNextRun(storage: Storage, runnerId: string): RunAssignment | null {
-  const runner = storage.db.prepare(`SELECT runner_role FROM runners WHERE id = ?`).get(runnerId) as
-    | { runner_role: string }
-    | undefined;
-  const runnerRole = runner?.runner_role ?? "implementer";
-  const row = storage.db
+  const runner = getRunner(storage, runnerId);
+  const runnerRole = runner?.runnerRole ?? "implementer";
+  const rows = storage.db
     .prepare(
       `SELECT r.id, r.work_item_id, r.stage_key, r.role, w.host, w.host_id, w.title, w.body,
+              w.delegate_body_sha256, w.authorization_stale, w.archived,
               p.head_sha, p.number, p.url, p.branch, p.base
        FROM runs r
        JOIN work_items w ON w.id = r.work_item_id
@@ -155,58 +262,65 @@ export function claimNextRun(storage: Storage, runnerId: string): RunAssignment 
            (? = 'reviewer' AND r.role = 'reviewer' AND p.head_sha IS NOT NULL)
            OR (? = 'implementer' AND (r.role IS NULL OR r.role = 'implementer'))
          )
-       ORDER BY r.created_at ASC LIMIT 1`,
+       ORDER BY r.created_at ASC LIMIT 50`,
     )
-    .get(runnerRole, runnerRole) as
-    | {
-        id: string;
-        work_item_id: string;
-        stage_key: string;
-        role: string | null;
-        host: string;
-        host_id: string;
-        title: string;
-        body: string;
-        head_sha: string | null;
-        number: number | null;
-        url: string | null;
-        branch: string | null;
-        base: string | null;
-      }
-    | undefined;
-  if (!row) return null;
+    .all(runnerRole, runnerRole) as (ClaimableItem & {
+    id: string;
+    work_item_id: string;
+    stage_key: string | null;
+    role: string | null;
+    host: string;
+    host_id: string;
+    title: string;
+    body: string;
+    head_sha: string | null;
+    number: number | null;
+    url: string | null;
+    branch: string | null;
+    base: string | null;
+  })[];
   const now = new Date().toISOString();
-  const result = storage.db
-    .prepare(
-      `UPDATE runs SET status = 'running', runner_id = ?, updated_at = ?
-       WHERE id = ? AND status = 'queued' AND runner_id IS NULL`,
-    )
-    .run(runnerId, now, row.id);
-  if (result.changes === 0) return null;
-  return {
-    runId: row.id,
-    workItemId: row.work_item_id,
-    stageKey: row.stage_key,
-    role: row.role,
-    host: row.host,
-    hostId: row.host_id,
-    title: row.title,
-    body: row.body,
-    candidate:
-      row.head_sha === null
-        ? null
-        : {
-            headSha: row.head_sha,
-            pullRequestNumber: row.number,
-            pullRequestUrl: row.url,
-            branch: row.branch,
-            base: row.base,
-          },
-  };
+  for (const row of rows) {
+    const assignment: RunAssignment = {
+      runId: row.id,
+      workItemId: row.work_item_id,
+      stageKey: row.stage_key ?? "",
+      role: row.role,
+      host: row.host,
+      hostId: row.host_id,
+      title: row.title,
+      body: row.body,
+      criteriaSha256: row.delegate_body_sha256 ?? "",
+      candidate:
+        row.head_sha === null
+          ? null
+          : {
+              headSha: row.head_sha,
+              pullRequestNumber: row.number,
+              pullRequestUrl: row.url,
+              branch: row.branch,
+              base: row.base,
+            },
+    };
+    const blocked = claimBlockReason(row, row.stage_key ?? "");
+    if (blocked) {
+      failAtClaim(storage, assignment, blocked);
+      continue;
+    }
+    const result = storage.db
+      .prepare(
+        `UPDATE runs SET status = 'running', runner_id = ?, head_sha = ?, updated_at = ?
+         WHERE id = ? AND status = 'queued' AND runner_id IS NULL`,
+      )
+      .run(runnerId, assignment.candidate?.headSha ?? null, now, row.id);
+    if (result.changes === 1) return assignment;
+  }
+  return null;
 }
-
 export type CompleteRunPayload = {
   status: "succeeded" | "failed";
+  /** Why a run failed, in one word-shaped reason; shown on the board. */
+  blockedReason?: string | null;
   sessionId?: string | null;
   totalCostUsd?: number | null;
   headSha?: string | null;
@@ -220,15 +334,26 @@ export type CompleteRunPayload = {
     branch: string;
     base?: string | null;
   };
+  verdict?: {
+    verdict: "pass" | "fail";
+    commitSha: string;
+    details?: string;
+  };
 };
-
-export function completeRun(storage: Storage, runId: string, payload: CompleteRunPayload): void {
+export function completeRun(
+  storage: Storage,
+  runId: string,
+  payload: CompleteRunPayload,
+  resultSha256: string | null = null,
+): void {
   const now = new Date().toISOString();
   storage.db
     .prepare(
       `UPDATE runs SET status = ?, session_id = COALESCE(?, session_id),
         total_cost_usd = COALESCE(?, total_cost_usd), head_sha = COALESCE(?, head_sha),
-        branch = COALESCE(?, branch), workspace_path = COALESCE(?, workspace_path), updated_at = ?
+        branch = COALESCE(?, branch), workspace_path = COALESCE(?, workspace_path),
+        blocked_reason = COALESCE(?, blocked_reason), result_sha256 = COALESCE(?, result_sha256),
+        updated_at = ?
        WHERE id = ?`,
     )
     .run(
@@ -238,6 +363,8 @@ export function completeRun(storage: Storage, runId: string, payload: CompleteRu
       payload.headSha ?? null,
       payload.branch ?? null,
       payload.workspacePath ?? null,
+      payload.blockedReason ?? null,
+      resultSha256,
       now,
       runId,
     );

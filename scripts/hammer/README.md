@@ -27,6 +27,10 @@ The script writes an HTML page that posts the App manifest to GitHub; open the p
 
 ## Deploy / update
 
+Run the scripts from your workstation with `MDT_DEPLOY_HOST=hammer` (the tailnet name; the LAN address below does not answer from every network). Deploying never copies or resets host state: `.env`, `.env.runner`, `github-app.env`, `data/` and `logs/` stay, and a checkout with unpushed commits stops the deploy (`MDT_DEPLOY_FORCE=1` resets tracked files).
+
+Each deploy writes `.env.runner` with [`render-runner-env.sh`](render-runner-env.sh): what the runner process needs (its identity and limits, the repository, the model key, the one setup token matching its role) and nothing else. The App private key stays in `.env`, read only by the control plane.
+
 Default **`MDT_DEPLOY_MODE=git`**: `git clone` / `git pull` on Hammer (required for `git worktree` + push). Use **`MDT_DEPLOY_MODE=rsync`** only for quick local experiments (no draft PR).
 
 ```bash
@@ -40,9 +44,11 @@ export MDT_DEPLOY_BRANCH=ph1/gate-experiment
 After creating the GitHub App, put `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` in a local file (one `KEY=value` per line, PEM as `\n` escapes) and run:
 
 ```bash
-./scripts/hammer/merge-env-file.sh ./github-app.env
-EXPECT_INSTALLATION_TOKEN=200 ./scripts/hammer/installation-token-smoke.sh
+MDT_DEPLOY_HOST=hammer ./scripts/hammer/merge-env-file.sh ./github-app.env
+MDT_DEPLOY_HOST=hammer EXPECT_INSTALLATION_TOKEN=200 ./scripts/hammer/installation-token-smoke.sh
 ```
+
+`installation-token-smoke.sh` calls the operator route `POST /api/v1/github/app-check` (503 until the App is configured, then 200 with an expiry; it never returns a token).
 
 ## Ports
 
@@ -55,8 +61,11 @@ EXPECT_INSTALLATION_TOKEN=200 ./scripts/hammer/installation-token-smoke.sh
 ## Gate smoke (T1.15/T1.16)
 
 ```bash
-./scripts/hammer/ph1-gate-api-smoke.sh
+MDT_DEPLOY_HOST=hammer ./scripts/hammer/ph1-gate-api-smoke.sh
+MDT_DEPLOY_HOST=hammer ./scripts/hammer/cleanup-smoke.sh   # removes what older smoke runs left behind
 ```
+
+The smoke registers a reviewer with a random token, delivers a verdict through the run-complete route, and revokes the reviewer and archives its card before it exits.
 
 ## Operations
 
@@ -71,9 +80,9 @@ tail -f ~/dev/work-midnalabs/myDevToDos/logs/com.mydevtodos.control-plane.log
 ## Enable real runs (stub off)
 
 1. SSH to Hammer and edit `~/dev/work-midnalabs/myDevToDos/.env`.
-2. Set `MDT_RUNNER_STUB=0`, `GITHUB_OWNER`, `GITHUB_REPO`, and either `GITHUB_TOKEN` or `GITHUB_APP_*` (see `docs/github-app.md`).
-3. Add `ANTHROPIC_API_KEY` to `.env` if Claude adapter should call the API.
-4. Restart LaunchAgents; ensure Funnel is running.
+2. Set `MDT_RUNNER_STUB=0`, `GITHUB_OWNER`, `GITHUB_REPO`, and `GITHUB_APP_*` (see `docs/github-app.md`); `GITHUB_TOKEN` is only the control plane's read credential.
+3. Add `ANTHROPIC_API_KEY` to `.env` if the Claude adapter should call the API; `render-runner-env.sh` passes it to the runner.
+4. Restart LaunchAgents (`./scripts/hammer/deploy.sh` or `merge-env-file.sh` do it); ensure Funnel is running.
 5. Open **https://hammer-1.tailf3701e.ts.net** and follow the [live dry run checklist](../../docs/PH1-gate-experiment-checklist.md#suggested-live-dry-run).
 
 ## SSH deploy access
@@ -94,6 +103,7 @@ From WSL/Maya, print the line to paste on Hammer:
 
 ## Security
 
-- `.env` is not rsynced; `MDT_RUNNER_SETUP_TOKEN` is generated once on first deploy.
-- Do not commit Hammer’s `.env`.
+- `.env` is never synced and holds the App private key, both setup tokens and the control plane's `GITHUB_TOKEN`; the runner reads `.env.runner` instead.
+- `MDT_RUNNER_SETUP_TOKEN` and `MDT_REVIEWER_SETUP_TOKEN` are separate secrets; a smoke or a new runner never gets the other role's token.
+- Do not commit Hammer’s `.env` or `.env.runner`.
 - Funnel exposes the control plane to the internet; keep PH1 stub/real runs scoped to dogfood repo and maintainer-only labels.
