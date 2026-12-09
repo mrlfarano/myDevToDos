@@ -69,8 +69,15 @@ missing="$(gate | jq -r '.gate.missing | join(",")')"
 }
 
 if [ "$LIVE_CI" != "1" ]; then
-  json -X POST "${BASE}/api/v1/gates/ci" -H "$(operator)" \
-    -d "{\"workItemId\":\"${WORK}\",\"headSha\":\"${HEAD_SHA}\",\"checks\":[{\"name\":\"verify\",\"conclusion\":\"success\",\"app\":{\"slug\":\"github-actions\"}}]}" >/dev/null
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/v1/gates/ci" \
+    -H 'content-type: application/json' -H "$(operator)" \
+    -d "{\"workItemId\":\"${WORK}\",\"headSha\":\"${HEAD_SHA}\",\"checks\":[{\"name\":\"verify\",\"conclusion\":\"success\",\"app\":{\"slug\":\"github-actions\"}}]}")"
+  if [ "$code" = "409" ]; then
+    echo "ph1-gate-api-smoke-remote: this control plane reads CI from GitHub (GitHub App configured)." >&2
+    echo "Rerun with MDT_SMOKE_LIVE_CI=1 from a checkout whose HEAD has CI." >&2
+    exit 3
+  fi
+  [[ "$code" == "200" ]] || { echo "gates/ci answered ${code}, expected 200" >&2; exit 1; }
 fi
 
 json -X POST "${BASE}/api/v1/runners/register" -H "$(reviewer_setup)" \
