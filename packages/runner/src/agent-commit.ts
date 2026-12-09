@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+/** Git runs with hooks disabled: a hook of the user's repository must not run here. */
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 
 /**
  * Whether the worktree holds work on top of the commit it started from, committed by
@@ -24,36 +26,48 @@ export async function overlayFilesInDiff(worktreePath: string, baseSha: string):
       OVERLAY_PATHS.some((overlay) => path === overlay || path.startsWith(overlay)),
     );
 }
-export async function hasUnpublishedChanges(
+/** What the runner installs into every worktree before a session; not the agent's work. */
+const RUNNER_INSTALLED = [".claude", ".mcp.json"];
+
+/**
+ * Why the worktree holds unpublished work, or null when it holds none: commits beyond
+ * the commit it started from, by whoever made them (a change and its revert are still
+ * two commits), or changes and untracked files outside what the runner installed.
+ */
+export async function unpublishedReason(
   worktreePath: string,
   baseSha: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const git = (args: string[]) =>
     execFileAsync("git", [...NO_HOOKS, ...args], {
       cwd: worktreePath,
       maxBuffer: 16 * 1024 * 1024,
     });
-  const { stdout: committed } = await git(["diff", "--name-only", `${baseSha}..HEAD`]);
-  if (committed.trim().length > 0) return true;
+  const { stdout: ahead } = await git(["rev-list", "--count", `${baseSha}..HEAD`]);
+  if (Number(ahead.trim()) > 0) return "it has commits beyond its starting point";
   const { stdout: status } = await git([
     "status",
     "--porcelain",
     "--untracked-files=all",
     "--",
     ".",
-    ":(exclude).claude",
-    ":(exclude).mcp.json",
-    ":(exclude).codex",
-    ":(exclude).agents",
+    ...RUNNER_INSTALLED.map((path) => `:(exclude)${path}`),
   ]);
-  return status.trim().length > 0;
+  return status.trim().length > 0 ? "it has uncommitted changes" : null;
+}
+
+/** Whether the worktree holds work on top of the commit it started from. */
+export async function hasUnpublishedChanges(
+  worktreePath: string,
+  baseSha: string,
+): Promise<boolean> {
+  return (await unpublishedReason(worktreePath, baseSha)) !== null;
 }
 
 /** Author of candidate commits made on behalf of an agent run. */
 export const AGENT_AUTHOR = { name: "myDevToDos Agent", email: "agent@mydevtodos.invalid" };
 
 /** Git hooks of the repository are not run for runner commands. */
-const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 
 export type CommitOutcome = {
   committed: boolean;

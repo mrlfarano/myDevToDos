@@ -1,15 +1,26 @@
 import { execFile, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { commitAgentChanges, overlayFilesInDiff } from "./agent-commit.js";
+import {
+  commitAgentChanges,
+  hasUnpublishedChanges,
+  overlayFilesInDiff,
+  unpublishedReason,
+} from "./agent-commit.js";
 import { buildAgentEnv } from "./execute-run.js";
 import { anonymousGitEnv, gitAuthEnv, prBaseBranch } from "./github-publish.js";
 import { prepareCandidate } from "./review-candidate.js";
 import { buildReviewPrompt, parseVerdict } from "./review-prompt.js";
-import { createRunWorkspace, keepWorkspace, sweepStaleWorkspaces } from "./workspace.js";
+import {
+  createRunWorkspace,
+  keepWorkspace,
+  removeDetachedWorktree,
+  sweepStaleWorkspaces,
+} from "./workspace.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -298,6 +309,9 @@ describe("stale workspace sweep", () => {
     const repo = await makeRepo();
     const dirty = await createRunWorkspace(repo, "run-66666666", "github:6");
     const committed = await createRunWorkspace(repo, "run-77777777", "github:7");
+    const reverted = await createRunWorkspace(repo, "run-88888888", "github:8");
+    const notes = await createRunWorkspace(repo, "run-99999999", "github:9");
+    const configured = await createRunWorkspace(repo, "run-55555555", "github:5");
     const dead = spawnSync(process.execPath, ["-e", ""]).pid as number;
     const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
     const die = async (parent: string) => {
@@ -315,29 +329,59 @@ describe("stale workspace sweep", () => {
       ["-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "-q", "-m", "wip"],
       { cwd: committed.path },
     );
-    await die(dirname(dirty.path));
-    await die(dirname(committed.path));
+    // A change and its revert are two commits; a file the runner did not install is
+    // work wherever it lies. What the runner installs itself is not.
+    const commit = (path: string, message: string) =>
+      execFileAsync(
+        "git",
+        [
+          "-c",
+          "user.name=agent",
+          "-c",
+          "user.email=agent@example.com",
+          "commit",
+          "-q",
+          "-m",
+          message,
+        ],
+        { cwd: path },
+      );
+    await writeFile(join(reverted.path, "draft.ts"), "export const draft = true;\n");
+    await execFileAsync("git", ["add", "draft.ts"], { cwd: reverted.path });
+    await commit(reverted.path, "draft");
+    await rm(join(reverted.path, "draft.ts"));
+    await execFileAsync("git", ["add", "-A"], { cwd: reverted.path });
+    await commit(reverted.path, "revert");
+    await mkdir(join(notes.path, ".agents"), { recursive: true });
+    await writeFile(join(notes.path, ".agents", "notes.md"), "what I found\n");
+    await mkdir(join(configured.path, ".claude"), { recursive: true });
+    await writeFile(join(configured.path, ".claude", "settings.json"), "{}");
+    await writeFile(join(configured.path, ".mcp.json"), "{}");
+    for (const workspace of [dirty, committed, reverted, notes, configured]) {
+      await die(dirname(workspace.path));
+    }
 
     const held: string[] = [];
-    expect(
-      await sweepStaleWorkspaces(repo, 60 * 60 * 1000, Date.now(), (path, reason) =>
-        held.push(`${path}: ${reason}`),
-      ),
-    ).toEqual([]);
-    expect(held).toHaveLength(2);
+    const first = await sweepStaleWorkspaces(repo, 60 * 60 * 1000, Date.now(), (path, reason) =>
+      held.push(`${path}: ${reason}`),
+    );
+    expect(first).toEqual([configured.path]);
+    expect(held).toHaveLength(4);
     expect(held.join("\n")).toContain("it has uncommitted changes");
     expect(held.join("\n")).toContain("it has commits beyond its starting point");
-    for (const path of [dirty.path, committed.path]) {
+    for (const path of [dirty.path, committed.path, reverted.path, notes.path]) {
       expect((await stat(path)).isDirectory()).toBe(true);
     }
 
     // Once the work is gone, the worktree is what the sweep takes.
     await rm(join(dirty.path, "wip.ts"));
     await execFileAsync("git", ["reset", "-q", "--hard", "HEAD~1"], { cwd: committed.path });
+    await execFileAsync("git", ["reset", "-q", "--hard", "HEAD~2"], { cwd: reverted.path });
+    await rm(join(notes.path, ".agents"), { recursive: true });
     held.length = 0;
     expect(
       await sweepStaleWorkspaces(repo, 60 * 60 * 1000, Date.now(), (path) => held.push(path)),
-    ).toEqual([dirty.path, committed.path].sort());
+    ).toEqual([dirty.path, committed.path, reverted.path, notes.path].sort());
     expect(held).toEqual([]);
   });
 });
@@ -379,12 +423,70 @@ describe("candidate origin", () => {
     await expect(prepareCandidate(repo, candidate, null)).rejects.toThrow(
       "never a remote that answers to this user's own credentials",
     );
-    // The served repository over HTTPS passes the check (the candidate commit is
-    // simply not there, which is the next refusal).
-    await execFileAsync("git", ["remote", "set-url", "origin", "https://github.com/org/repo"], {
+  });
+
+  it("reads through a repository of its own, whatever the checkout's git configuration says", async () => {
+    // A base commit on main and the candidate on a branch, in a repository on this
+    // machine.
+    const upstream = await makeRepo();
+    const git = (cwd: string, args: string[]) =>
+      execFileAsync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
+        cwd,
+      });
+    await git(upstream, ["commit", "-q", "--allow-empty", "-m", "base"]);
+    const { stdout: baseOut } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+      cwd: upstream,
+    });
+    const base = baseOut.trim();
+    await git(upstream, ["checkout", "-q", "-b", "feature"]);
+    await writeFile(join(upstream, "feature.ts"), "export const answer = 42;\n");
+    await git(upstream, ["add", "feature.ts"]);
+    await git(upstream, ["commit", "-q", "-m", "candidate"]);
+    const { stdout: headOut } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+      cwd: upstream,
+    });
+    const head = headOut.trim();
+    await git(upstream, ["checkout", "-q", "main"]);
+    // The deploy checkout carries the user's git configuration: an authentication
+    // header for every request, a URL rewrite and a credential helper.
+    const root = await mkdtemp(join(tmpdir(), "mdt-review-"));
+    roots.push(root);
+    const repo = join(root, "clone");
+    await execFileAsync("git", ["clone", "-q", upstream, repo]);
+    await git(repo, ["config", "http.extraHeader", "Authorization: Bearer users-secret"]);
+    await git(repo, ["config", "url.https://example.com/.insteadOf", upstream]);
+    await git(repo, ["config", "credential.helper", "store"]);
+
+    const checkout = await prepareCandidate(
+      repo,
+      {
+        headSha: head,
+        pullRequestNumber: null,
+        pullRequestUrl: null,
+        branch: "feature",
+        base: "main",
+      },
+      null,
+    );
+    expect(checkout.mergeBase).toBe(base);
+    expect(checkout.diff).toContain("feature.ts");
+    expect(await readFile(join(checkout.path, "feature.ts"), "utf8")).toContain("42");
+    // The repository the review fetched into carries nothing of the checkout's
+    // configuration: no header, rewrite or helper; the checkout's own is unchanged.
+    const { stdout: localConfig } = await execFileAsync(
+      "git",
+      ["config", "--local", "--name-only", "--list"],
+      { cwd: checkout.repository },
+    );
+    expect(localConfig).not.toMatch(/^(http|url|credential)\./m);
+    const { stdout: stillThere } = await execFileAsync("git", ["config", "--local", "--list"], {
       cwd: repo,
     });
-    expect(await failure(prepareCandidate(repo, candidate, null))).not.toContain("own credentials");
+    expect(stillThere).toContain("http.extraheader=Authorization: Bearer users-secret");
+
+    await removeDetachedWorktree(checkout.path, checkout.parent, checkout.repository);
+    await rm(checkout.transport, { recursive: true, force: true });
+    expect(existsSync(checkout.transport)).toBe(false);
   });
 
   it("reads a repository on this machine, with or without a served repository named", async () => {
@@ -402,6 +504,71 @@ describe("candidate origin", () => {
 });
 
 describe("candidate commit", () => {
+  it("finds unpublished work in commits and in files, outside what the runner installed", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-33333333", "github:3");
+    expect(await hasUnpublishedChanges(workspace.path, workspace.baseSha)).toBe(false);
+    // A change and its revert leave a tree equal to the base, and still two commits.
+    await writeFile(join(workspace.path, "draft.ts"), "export const draft = true;\n");
+    await execFileAsync("git", ["add", "draft.ts"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      [
+        "-c",
+        "user.name=agent",
+        "-c",
+        "user.email=agent@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "draft",
+      ],
+      { cwd: workspace.path },
+    );
+    await rm(join(workspace.path, "draft.ts"));
+    await execFileAsync("git", ["add", "-A"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      [
+        "-c",
+        "user.name=agent",
+        "-c",
+        "user.email=agent@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "revert",
+      ],
+      { cwd: workspace.path },
+    );
+    expect(
+      (
+        await execFileAsync("git", ["diff", "--name-only", `${workspace.baseSha}..HEAD`], {
+          cwd: workspace.path,
+        })
+      ).stdout.trim(),
+    ).toBe("");
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe(
+      "it has commits beyond its starting point",
+    );
+    await execFileAsync("git", ["reset", "-q", "--hard", `${workspace.baseSha}`], {
+      cwd: workspace.path,
+    });
+    expect(await hasUnpublishedChanges(workspace.path, workspace.baseSha)).toBe(false);
+    // A file under a directory the runner does not install is the agent's work.
+    await mkdir(join(workspace.path, ".agents"), { recursive: true });
+    await writeFile(join(workspace.path, ".agents", "notes.md"), "what I found\n");
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe(
+      "it has uncommitted changes",
+    );
+    await rm(join(workspace.path, ".agents"), { recursive: true });
+    // What the runner installs is not.
+    await mkdir(join(workspace.path, ".claude"), { recursive: true });
+    await writeFile(join(workspace.path, ".claude", "settings.json"), "{}");
+    await writeFile(join(workspace.path, ".mcp.json"), "{}");
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBeNull();
+  });
+
   it("commits the agent's edits under the agent identity, without runner configuration", async () => {
     const repo = await makeRepo();
     const workspace = await createRunWorkspace(repo, "run-44444444", "github:4");

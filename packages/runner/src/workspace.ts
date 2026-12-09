@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { unpublishedReason } from "./agent-commit.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -188,26 +189,11 @@ async function unpublishedWork(
 ): Promise<string | null> {
   const git = async (cwd: string, args: string[]) =>
     (await execFileAsync("git", args, { cwd })).stdout.trim();
-  // The runner's own configuration is not the agent's work.
-  const status = await git(worktreePath, [
-    "status",
-    "--porcelain",
-    "--untracked-files=all",
-    "--",
-    ".",
-    ":(exclude).claude",
-    ":(exclude).mcp.json",
-    ":(exclude).codex",
-    ":(exclude).agents",
-  ]).catch(() => null);
-  if (status === null) return "its state cannot be read";
-  if (status.length > 0) return "it has uncommitted changes";
   const base = baseSha ?? (await git(repoRoot, ["rev-parse", "HEAD"]).catch(() => null)) ?? null;
   if (!base) return "its starting commit is unknown";
-  const ahead = await git(worktreePath, ["rev-list", "--count", `${base}..HEAD`]).catch(() => null);
-  if (ahead === null) return "its commits cannot be read";
-  if (Number(ahead) > 0) return "it has commits beyond its starting point";
-  return null;
+  // The same judgement as after a session: commits beyond the starting point count
+  // whoever made them, and every file outside the runner's own configuration is work.
+  return unpublishedReason(worktreePath, base).catch(() => "its state cannot be read");
 }
 
 /**

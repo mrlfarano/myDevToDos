@@ -1,0 +1,82 @@
+import { spawnSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { runnerChildEnv } from "../../../scripts/dev-runner.mjs";
+
+const launcher = fileURLToPath(new URL("../../../scripts/dev-runner.mjs", import.meta.url));
+const roots: string[] = [];
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+describe("the runner child of npm run dev", () => {
+  it("starts with the implementer's secret and without the operator's", () => {
+    const env = runnerChildEnv({
+      PATH: "/bin",
+      MDT_RUNNER_SETUP_TOKEN: "operator-secret",
+      MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+      HOME: "/home/someone",
+    });
+    expect(env).toEqual({
+      PATH: "/bin",
+      MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+      HOME: "/home/someone",
+    });
+  });
+
+  it("refuses to start without the implementer's secret, whatever else is set", () => {
+    expect(() => runnerChildEnv({ MDT_RUNNER_SETUP_TOKEN: "operator-secret" })).toThrow(
+      "never with the operator's",
+    );
+  });
+
+  it("hands the real launcher process no operator secret", async () => {
+    // A stand-in npm on the PATH writes the environment it was started with.
+    const root = await mkdtemp(join(tmpdir(), "mdt-dev-launcher-"));
+    roots.push(root);
+    const dump = join(root, "seen.json");
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    await writeFile(
+      join(bin, "npm"),
+      `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(dump)}, JSON.stringify({ args: process.argv.slice(2), env: process.env }));
+`,
+    );
+    await chmod(join(bin, "npm"), 0o755);
+    const result = spawnSync("node", [launcher], {
+      env: {
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        HOME: root,
+        MDT_RUNNER_SETUP_TOKEN: "operator-secret",
+        MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+        MDT_RUNNER_STUB: "1",
+      },
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(0);
+    const seen = JSON.parse(await readFile(dump, "utf8")) as {
+      args: string[];
+      env: Record<string, string | undefined>;
+    };
+    expect(seen.args).toEqual(["run", "dev", "-w", "@mydevtodos/runner"]);
+    expect(seen.env.MDT_RUNNER_SETUP_TOKEN).toBeUndefined();
+    expect(JSON.stringify(seen)).not.toContain("operator-secret");
+    expect(seen.env.MDT_IMPLEMENTER_SETUP_TOKEN).toBe("implementer-secret");
+    expect(seen.env.MDT_RUNNER_STUB).toBe("1");
+  });
+
+  it("stops with a message when the implementer's secret is missing", () => {
+    const result = spawnSync("node", [launcher], {
+      env: { PATH: process.env.PATH ?? "", MDT_RUNNER_SETUP_TOKEN: "operator-secret" },
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("MDT_IMPLEMENTER_SETUP_TOKEN is not set");
+    expect(result.stderr).not.toContain("operator-secret");
+  });
+});
