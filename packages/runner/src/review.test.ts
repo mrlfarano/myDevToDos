@@ -1,12 +1,23 @@
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   commitAgentChanges,
+  commitsOutsideTheTree,
+  filesOutsideTheTree,
   hasUnpublishedChanges,
   overlayFilesInDiff,
   unpublishedReason,
@@ -336,6 +347,7 @@ describe("stale workspace sweep", () => {
     const reverted = await createRunWorkspace(repo, "run-88888888", "github:8");
     const notes = await createRunWorkspace(repo, "run-99999999", "github:9");
     const configured = await createRunWorkspace(repo, "run-55555555", "github:5");
+    const elsewhere = await createRunWorkspace(repo, "run-52525252", "github:52");
     const dead = spawnSync(process.execPath, ["-e", ""]).pid as number;
     const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
     const die = async (parent: string) => {
@@ -381,7 +393,15 @@ describe("stale workspace sweep", () => {
     await mkdir(join(configured.path, ".claude"), { recursive: true });
     await writeFile(join(configured.path, ".claude", "settings.json"), "{}");
     await writeFile(join(configured.path, ".mcp.json"), "{}");
-    for (const workspace of [dirty, committed, reverted, notes, configured]) {
+    // The agent committed on its branch, then moved the checkout back to the base:
+    // HEAD holds nothing new, the branch holds the work.
+    await writeFile(join(elsewhere.path, "moved.ts"), "export const moved = true;\n");
+    await execFileAsync("git", ["add", "moved.ts"], { cwd: elsewhere.path });
+    await commit(elsewhere.path, "moved");
+    await execFileAsync("git", ["checkout", "-q", "--detach", elsewhere.baseSha], {
+      cwd: elsewhere.path,
+    });
+    for (const workspace of [dirty, committed, reverted, notes, configured, elsewhere]) {
       await die(dirname(workspace.path));
     }
 
@@ -390,10 +410,10 @@ describe("stale workspace sweep", () => {
       held.push(`${path}: ${reason}`),
     );
     expect(first).toEqual([configured.path]);
-    expect(held).toHaveLength(4);
+    expect(held).toHaveLength(5);
     expect(held.join("\n")).toContain("it has uncommitted changes");
     expect(held.join("\n")).toContain("it has commits beyond its starting point");
-    for (const path of [dirty.path, committed.path, reverted.path, notes.path]) {
+    for (const path of [dirty.path, committed.path, reverted.path, notes.path, elsewhere.path]) {
       expect((await stat(path)).isDirectory()).toBe(true);
     }
 
@@ -402,10 +422,11 @@ describe("stale workspace sweep", () => {
     await execFileAsync("git", ["reset", "-q", "--hard", "HEAD~1"], { cwd: committed.path });
     await execFileAsync("git", ["reset", "-q", "--hard", "HEAD~2"], { cwd: reverted.path });
     await rm(join(notes.path, ".agents"), { recursive: true });
+    await execFileAsync("git", ["branch", "-D", elsewhere.branch], { cwd: repo });
     held.length = 0;
     expect(
       await sweepStaleWorkspaces(repo, 60 * 60 * 1000, Date.now(), (path) => held.push(path)),
-    ).toEqual([dirty.path, committed.path, reverted.path, notes.path].sort());
+    ).toEqual([dirty.path, committed.path, reverted.path, notes.path, elsewhere.path].sort());
     expect(held).toEqual([]);
   });
 });
@@ -591,6 +612,117 @@ describe("candidate commit", () => {
     await writeFile(join(workspace.path, ".claude", "settings.json"), "{}");
     await writeFile(join(workspace.path, ".mcp.json"), "{}");
     expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBeNull();
+  });
+
+  it("counts a file whose name contains an arrow, and build output git does not ignore", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-42424242", "github:4");
+    await writeFile(join(workspace.path, ".gitignore"), "dist/\n");
+    await execFileAsync("git", ["add", ".gitignore"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      [
+        "-c",
+        "user.name=agent",
+        "-c",
+        "user.email=agent@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "ignore",
+      ],
+      { cwd: workspace.path },
+    );
+    const base = (
+      await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: workspace.path })
+    ).stdout.trim();
+    // Ignored build output is regenerable; a file that only looks like it is not.
+    await mkdir(join(workspace.path, "dist"), { recursive: true });
+    await writeFile(join(workspace.path, "dist", "build.js"), "");
+    await mkdir(join(workspace.path, "notes -> dist"), { recursive: true });
+    await writeFile(join(workspace.path, "notes -> dist", "decision.md"), "why\n");
+    expect((await filesOutsideTheTree(workspace.path)).sort()).toEqual([
+      "notes -> dist/decision.md",
+    ]);
+    // Build output that the repository tracks is work like any other when it changes.
+    await execFileAsync("git", ["add", "-f", "dist/build.js"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "-q", "-m", "out"],
+      { cwd: workspace.path },
+    );
+    await writeFile(join(workspace.path, "dist", "build.js"), "changed");
+    expect(
+      await unpublishedReason(
+        workspace.path,
+        (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: workspace.path })).stdout.trim(),
+      ),
+    ).toBe("it has uncommitted changes");
+    expect(await hasUnpublishedChanges(workspace.path, base, workspace.branch)).toBe(true);
+  });
+
+  it("keeps a worktree whose file git was told not to look at", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-51515151", "github:5");
+    await execFileAsync("git", ["update-index", "--assume-unchanged", "a.txt"], {
+      cwd: workspace.path,
+    });
+    await appendFile(join(workspace.path, "a.txt"), "a draft nobody sees\n");
+    // `git status` is clean; the edit is there all the same.
+    expect(
+      (
+        await execFileAsync("git", ["status", "--porcelain"], { cwd: workspace.path })
+      ).stdout.trim(),
+    ).toBe("");
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe(
+      "it has files git was told not to look at",
+    );
+    await execFileAsync("git", ["update-index", "--no-assume-unchanged", "a.txt"], {
+      cwd: workspace.path,
+    });
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe(
+      "it has uncommitted changes",
+    );
+  });
+
+  it("finds the assigned branch's commits when the checkout moved elsewhere", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-61616161", "github:6");
+    await writeFile(join(workspace.path, "feature.ts"), "export const answer = 42;\n");
+    await execFileAsync("git", ["add", "feature.ts"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "-q", "-m", "work"],
+      { cwd: workspace.path },
+    );
+    await execFileAsync("git", ["checkout", "-q", "--detach", workspace.baseSha], {
+      cwd: workspace.path,
+    });
+    expect(await commitsOutsideTheTree(workspace.path, workspace.branch)).toBe(0);
+    // HEAD is the starting commit and the tree is clean: without the branch, nothing
+    // would be found, and removing the worktree would drop the only reference.
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBeNull();
+    expect(await unpublishedReason(workspace.path, workspace.baseSha, workspace.branch)).toBe(
+      "it has commits beyond its starting point",
+    );
+    // A commit made on the detached checkout is on no branch at all.
+    await writeFile(join(workspace.path, "loose.ts"), "export const loose = true;\n");
+    await execFileAsync("git", ["add", "loose.ts"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      [
+        "-c",
+        "user.name=agent",
+        "-c",
+        "user.email=agent@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "loose",
+      ],
+      { cwd: workspace.path },
+    );
+    expect(await commitsOutsideTheTree(workspace.path, workspace.branch)).toBe(1);
   });
 
   it("commits the agent's edits under the agent identity, without runner configuration", async () => {

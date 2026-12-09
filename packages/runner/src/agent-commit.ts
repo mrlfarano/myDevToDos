@@ -39,7 +39,8 @@ const REGENERABLE_IGNORED = ["node_modules/", "dist/", "coverage/"];
 /**
  * Files of the worktree that are not part of the committed tree: changed, added and
  * untracked files, and ignored files other than what the runner installs and what a
- * build regenerates. Listed with their status (`!!` for ignored).
+ * build regenerates. Read as NUL-delimited records, so that a path is a path whatever
+ * it contains (a file named `notes -> dist/x` is not build output under `dist/`).
  */
 export async function filesOutsideTheTree(worktreePath: string): Promise<string[]> {
   const { stdout } = await execFileAsync(
@@ -48,6 +49,7 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
       ...NO_HOOKS,
       "status",
       "--porcelain",
+      "-z",
       "--untracked-files=all",
       "--ignored",
       "--",
@@ -57,33 +59,91 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
     { cwd: worktreePath, maxBuffer: 16 * 1024 * 1024 },
   );
   const files: string[] = [];
-  for (const line of stdout.split("\n")) {
-    if (line.length < 4) continue;
-    const path = line.slice(3).split(" -> ").pop() ?? "";
+  const records = stdout.split("\0");
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (record.length < 4) continue;
+    const status = record.slice(0, 2);
+    const path = record.slice(3);
     if (!path) continue;
-    if (REGENERABLE_IGNORED.some((prefix) => path.startsWith(prefix))) continue;
+    // A rename or copy record carries the previous path in the record that follows.
+    if (status.includes("R") || status.includes("C")) i += 1;
+    // Build output is regenerable when the repository's rules ignore it; a file under
+    // `dist/` that git tracks or reports as new is work like any other.
+    if (status === "!!" && REGENERABLE_IGNORED.some((prefix) => path.startsWith(prefix))) {
+      continue;
+    }
     files.push(path);
   }
   return files;
 }
 
 /**
+ * Commits on no branch: commits at `HEAD` (or anywhere the checkout moved) that the
+ * assigned branch does not contain, and would be lost with the worktree.
+ */
+export async function commitsOutsideTheTree(worktreePath: string, branch: string): Promise<number> {
+  const branchRef = `refs/heads/${branch}`;
+  const onBranch = await execFileAsync(
+    "git",
+    [...NO_HOOKS, "rev-list", "--count", `${branchRef}..HEAD`],
+    { cwd: worktreePath, maxBuffer: 16 * 1024 * 1024 },
+  ).catch(() => null);
+  if (!onBranch) {
+    // No such branch: everything at HEAD beyond the base is on no branch, but the base
+    // is the caller's to judge; here nothing is known to be outside the tree.
+    return 0;
+  }
+  return Number(onBranch.stdout.trim()) || 0;
+}
+
+/**
+ * Entries git was told not to look at (`assume-unchanged`, `skip-worktree`): their
+ * edits never appear in `git status`, so a clean status proves nothing about them.
+ */
+async function hiddenEntries(worktreePath: string): Promise<number> {
+  const { stdout } = await execFileAsync("git", [...NO_HOOKS, "ls-files", "-v"], {
+    cwd: worktreePath,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  let count = 0;
+  for (const line of stdout.split("\n")) {
+    // Lowercase tag: assume-unchanged. `S`: skip-worktree.
+    const tag = line.charAt(0);
+    if (tag === "S" || (tag >= "a" && tag <= "z")) count += 1;
+  }
+  return count;
+}
+
+/**
  * Why the worktree holds unpublished work, or null when it holds none: commits beyond
  * the commit it started from, by whoever made them (a change and its revert are still
- * two commits), or files outside the tree (changed, untracked, or ignored by the
- * repository's rules) other than what the runner installed and what a build regenerates.
+ * two commits), at HEAD or on the assigned branch (an agent that moved the checkout
+ * elsewhere does not take its commits out of the tree); files git was told not to look
+ * at; or files outside the tree (changed, untracked, or ignored by the repository's
+ * rules) other than what the runner installed and what a build regenerates.
  */
 export async function unpublishedReason(
   worktreePath: string,
   baseSha: string,
+  branch?: string | null,
 ): Promise<string | null> {
   const git = (args: string[]) =>
     execFileAsync("git", [...NO_HOOKS, ...args], {
       cwd: worktreePath,
       maxBuffer: 16 * 1024 * 1024,
     });
-  const { stdout: ahead } = await git(["rev-list", "--count", `${baseSha}..HEAD`]);
-  if (Number(ahead.trim()) > 0) return "it has commits beyond its starting point";
+  const ahead = async (range: string): Promise<number> =>
+    Number(
+      (await git(["rev-list", "--count", range]).catch(() => ({ stdout: "0" }))).stdout.trim(),
+    ) || 0;
+  if ((await ahead(`${baseSha}..HEAD`)) > 0) return "it has commits beyond its starting point";
+  if (branch && (await ahead(`${baseSha}..refs/heads/${branch}`)) > 0) {
+    return "it has commits beyond its starting point";
+  }
+  if ((await hiddenEntries(worktreePath).catch(() => 0)) > 0) {
+    return "it has files git was told not to look at";
+  }
   return (await filesOutsideTheTree(worktreePath)).length > 0 ? "it has uncommitted changes" : null;
 }
 
@@ -91,8 +151,9 @@ export async function unpublishedReason(
 export async function hasUnpublishedChanges(
   worktreePath: string,
   baseSha: string,
+  branch?: string | null,
 ): Promise<boolean> {
-  return (await unpublishedReason(worktreePath, baseSha)) !== null;
+  return (await unpublishedReason(worktreePath, baseSha, branch)) !== null;
 }
 
 /** Author of candidate commits made on behalf of an agent run. */

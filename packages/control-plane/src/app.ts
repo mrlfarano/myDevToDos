@@ -574,6 +574,9 @@ export function buildApp(options: AppOptions): FastifyInstance {
       workItemId: string;
       headSha: string;
       checks: { name: string; conclusion: string | null; app?: { slug?: string } }[];
+      /** The caller's word that the check suites finished; without it nothing is a success. */
+      suitesCompleted?: boolean;
+      suitesFailed?: boolean;
     };
   }>("/api/v1/gates/ci", async (request, reply) => {
     if (!(await requireOperator(request, reply))) return reply;
@@ -585,11 +588,18 @@ export function buildApp(options: AppOptions): FastifyInstance {
         message: "CI status is read from GitHub through the GitHub App.",
       });
     }
+    // Check runs alone do not make a success: a suite that is still running has
+    // check runs too. The caller states that the suites completed; otherwise the
+    // evaluation stays pending, as it does for a suite read from GitHub.
     refreshCiCacheFromChecks(
       storage,
       request.body.workItemId,
       request.body.headSha,
       request.body.checks,
+      {
+        suitesCompleted: request.body.suitesCompleted === true,
+        suitesFailed: request.body.suitesFailed === true,
+      },
     );
     const pr = getPullRequest(storage, request.body.workItemId);
     if (pr?.headSha && pr.headSha !== request.body.headSha) {

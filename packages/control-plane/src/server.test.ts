@@ -214,6 +214,7 @@ roles:
         workItemId,
         headSha: "head88abc",
         checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+        suitesCompleted: true,
       },
     });
     // A standalone verdict is accepted only from a reviewer whose own run on the item
@@ -756,6 +757,60 @@ roles:
     expect(row?.pullRequest?.url).toContain("/pull/50");
   });
 
+  it("stays pending on a CI report that does not say the suites completed", async () => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      `
+version: 0
+stages:
+  - name: Verify
+    kind: mixed
+  - name: Review
+    kind: manual
+`,
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const workItemId = "github:43";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, archived, updated_at)
+         VALUES (?, 'github', '43', 'Draft', 'Criteria', 'x', 'verify', 'x', 0, 0, datetime('now'))`,
+      )
+      .run(workItemId);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 43, 'https://example/pr/43', 'head43abc', 'mdt/43', datetime('now'))`,
+      )
+      .run(workItemId);
+    const report = (extra: Record<string, unknown>) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/gates/ci",
+        headers: OPERATOR,
+        payload: {
+          workItemId,
+          headSha: "head43abc",
+          checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+          ...extra,
+        },
+      });
+    const missing = async () =>
+      (
+        (await app.inject({ method: "GET", url: "/api/v1/work-items/github:43/gate" })).json() as {
+          gate: { missing: string[] };
+        }
+      ).gate.missing;
+    // Check runs alone: a suite still running has them too.
+    await report({});
+    expect(await missing()).toContain("ci_success");
+    await report({ suitesCompleted: false });
+    expect(await missing()).toContain("ci_success");
+    await report({ suitesCompleted: true });
+    expect(await missing()).not.toContain("ci_success");
+  });
+
   it("returns ci check snapshots on work-items after gates/ci ingest (T1.8)", async () => {
     const storage = openStorage(":memory:");
     loadPipelineFromString(
@@ -795,6 +850,7 @@ stages:
           { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
           { name: "lint", conclusion: "failure", app: { slug: "github-actions" } },
         ],
+        suitesCompleted: true,
       },
     });
 
@@ -1259,6 +1315,7 @@ roles:
         workItemId,
         headSha,
         checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+        suitesCompleted: true,
       },
     });
     const held = await claimFirstRun("rev-secret");
@@ -1338,6 +1395,7 @@ roles:
         workItemId,
         headSha,
         checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+        suitesCompleted: true,
       },
     });
     const held = await claimFirstRun("rev-secret");

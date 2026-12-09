@@ -25,6 +25,8 @@ export type ClaudeRunResult = {
   rawTotalCostUsd: number | null;
   chargedCostUsd: number;
   status: "succeeded" | "failed";
+  /** Why the process could not run at all (no such executable); null otherwise. */
+  error?: string | null;
 };
 
 function positiveNumber(value: string | undefined): number | null {
@@ -86,6 +88,18 @@ export async function runClaudeHeadless(
   let status: "succeeded" | "failed" = "failed";
 
   const rl = createInterface({ input: child.stdout });
+  // A process that cannot start (no such executable, no permission) reports through
+  // `error`, never through its output. The listener is attached before anything is
+  // read: an unhandled `error` event takes the whole runner down with it.
+  const failure: { error: Error | null } = { error: null };
+  const ended = new Promise<number | null>((resolve) => {
+    child.on("error", (error) => {
+      failure.error = error;
+      rl.close();
+      resolve(null);
+    });
+    child.on("close", (code) => resolve(code));
+  });
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -104,10 +118,19 @@ export async function runClaudeHeadless(
     }
   }
 
-  const exitCode = await new Promise<number | null>((resolve) => {
-    child.on("close", (code) => resolve(code));
-    child.on("error", () => resolve(1));
-  });
+  const exitCode = await ended;
+
+  if (failure.error) {
+    return {
+      events,
+      exitCode: null,
+      sessionId,
+      rawTotalCostUsd,
+      chargedCostUsd,
+      status: "failed",
+      error: `the agent process did not start: ${failure.error.message}`,
+    };
+  }
 
   if (status === "succeeded" && exitCode !== 0) {
     status = "failed";

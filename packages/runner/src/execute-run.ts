@@ -2,6 +2,7 @@ import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
 import {
   commitAgentChanges,
+  commitsOutsideTheTree,
   filesOutsideTheTree,
   hasUnpublishedChanges,
   overlayFilesInDiff,
@@ -180,7 +181,10 @@ export async function executeRun(
   // top of the commit it started from is kept, whatever ended the run, until a person
   // removes its keep file.
   const keepUnpublished = async (reason: string, message: string): Promise<boolean> => {
-    if (!workspace || !(await hasUnpublishedChanges(workspace.path, workspace.baseSha))) {
+    if (
+      !workspace ||
+      !(await hasUnpublishedChanges(workspace.path, workspace.baseSha, workspace.branch))
+    ) {
       return false;
     }
     // The intent to keep is what protects the work. A keep file that could not be
@@ -208,7 +212,11 @@ export async function executeRun(
     if (!workspace || kept || published) return;
     let unpublished: boolean;
     try {
-      unpublished = await hasUnpublishedChanges(workspace.path, workspace.baseSha);
+      unpublished = await hasUnpublishedChanges(
+        workspace.path,
+        workspace.baseSha,
+        workspace.branch,
+      );
     } catch {
       unpublished = true;
     }
@@ -369,6 +377,10 @@ export async function executeRun(
       // the commit (notes, drafts, anything excluded from the candidate) are not
       // published with it. They stay where they are, in a kept worktree.
       const left = await filesOutsideTheTree(workspace.path).catch(() => ["?"]);
+      // Commits the agent made away from the assigned branch (a detached checkout) are
+      // on no branch once the worktree goes: they are unpublished work as well.
+      const loose = await commitsOutsideTheTree(workspace.path, workspace.branch).catch(() => 0);
+      if (loose > 0 && left.length === 0) left.push(`${loose} commit(s) on no branch`);
       if (left.length > 0) {
         await keepWorkspace(
           workspace.path,

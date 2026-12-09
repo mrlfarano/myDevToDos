@@ -33,6 +33,8 @@ type Owner = {
   repoRoot?: string;
   /** The commit the worktree started from; commits on top of it are unpublished work. */
   baseSha?: string;
+  /** The branch the run assigned; its commits beyond `baseSha` are unpublished work too. */
+  branch?: string;
 };
 
 async function writeOwner(
@@ -40,6 +42,7 @@ async function writeOwner(
   runId: string | null,
   repoRoot: string,
   baseSha?: string,
+  branch?: string,
 ): Promise<void> {
   // The worktree name is written for a person reading the file; the sweep never reads it.
   const owner: Owner & { worktree: string } = {
@@ -48,6 +51,7 @@ async function writeOwner(
     startedAt: new Date().toISOString(),
     repoRoot,
     baseSha,
+    branch,
     worktree: WORKTREE_DIR,
   };
   await writeFile(join(parent, OWNER_FILE), JSON.stringify(owner), "utf8");
@@ -79,7 +83,7 @@ export async function createRunWorkspace(
     });
     const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: worktreePath });
     baseSha = stdout.trim();
-    await writeOwner(parent, runId, repoRoot, baseSha);
+    await writeOwner(parent, runId, repoRoot, baseSha, branch);
   } catch (error) {
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
@@ -163,6 +167,7 @@ async function readOwner(parent: string): Promise<Owner | null> {
           startedAt: parsed.startedAt ?? "",
           repoRoot: typeof parsed.repoRoot === "string" ? parsed.repoRoot : undefined,
           baseSha: typeof parsed.baseSha === "string" ? parsed.baseSha : undefined,
+          branch: typeof parsed.branch === "string" ? parsed.branch : undefined,
         }
       : null;
   } catch {
@@ -186,6 +191,7 @@ async function unpublishedWork(
   worktreePath: string,
   repoRoot: string,
   baseSha: string | undefined,
+  branch?: string,
 ): Promise<string | null> {
   const git = async (cwd: string, args: string[]) =>
     (await execFileAsync("git", args, { cwd })).stdout.trim();
@@ -193,7 +199,7 @@ async function unpublishedWork(
   if (!base) return "its starting commit is unknown";
   // The same judgement as after a session: commits beyond the starting point count
   // whoever made them, and every file outside the runner's own configuration is work.
-  return unpublishedReason(worktreePath, base).catch(() => "its state cannot be read");
+  return unpublishedReason(worktreePath, base, branch).catch(() => "its state cannot be read");
 }
 
 /**
@@ -229,7 +235,7 @@ export async function sweepStaleWorkspaces(
     if (pidAlive(owner.pid)) continue;
     // Ownership is not consent to discard what is inside. A worktree with uncommitted
     // changes, or with commits nobody published, holds work: it stays for a person.
-    const reason = await unpublishedWork(path, repoRoot, owner.baseSha);
+    const reason = await unpublishedWork(path, repoRoot, owner.baseSha, owner.branch);
     if (reason) {
       onKeep?.(path, reason);
       continue;
