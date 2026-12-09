@@ -193,8 +193,14 @@ on, Coolify's own git webhook deploys every push it sees, including a commit
 whose CI failed, and this workflow could not prevent that. With it off, the
 webhook deploys nothing and every deployment goes through the steps above. A
 failed CI run never triggers a deploy. A manual deploy (the dashboard's Deploy
-button, the MCP `deploy` tool) deploys the pinned commit, the last one this
-workflow deployed, until someone changes the pin or turns Auto Deploy on.
+button, the MCP `deploy` tool) deploys the pinned commit, which is always a
+commit CI passed, until someone changes the pin or turns Auto Deploy on.
+
+The pin names the last commit CI passed, not the last commit that ran. When
+Coolify refuses to queue the deployment, or the deployment fails, the
+application stays pinned to that commit while the running containers may still
+be the previous one. The workflow's deploy and wait steps stop there, so the
+failed run is visible; a manual deploy afterwards builds the pinned commit.
 
 The workflow is the only writer of the pin. Coolify reads the pin when it queues
 a deployment, so a pin changed by hand between the workflow's pin step and its
@@ -217,8 +223,8 @@ and the read-back in between stops the job when the pin is not the tested commit
 ## Stopping or moving deploys
 
 Delete the two variables and the three secrets to stop automatic deploys without
-removing the workflow. The application then stays pinned to the last deployed
-commit with Auto Deploy off, so nothing deploys until you act: set its commit to
+removing the workflow. The application then stays pinned to the last commit CI
+passed, with Auto Deploy off, so nothing deploys until you act: set its commit to
 `HEAD` and turn Auto Deploy on in Coolify to deploy the branch tip on every push
 again.
 
