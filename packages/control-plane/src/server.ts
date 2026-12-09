@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openStorage } from "@mydevtodos/storage";
@@ -9,7 +10,16 @@ const SQLITE_PATH = process.env.SQLITE_PATH ?? resolve(process.cwd(), "data", "m
 const STATIC_ROOT = process.env.STATIC_ROOT
   ? resolve(process.env.STATIC_ROOT)
   : defaultStaticRoot();
-const PIPELINE_PATH = process.env.MDT_PIPELINE_PATH ?? resolve(process.cwd(), "mydevtodos.yaml");
+// The pipeline file: where the variable says, else in the working directory (a
+// deployment), else the one at the root of the checkout this package is part of
+// (`npm run dev` starts the server with the package as its working directory).
+function pipelinePath(): string {
+  if (process.env.MDT_PIPELINE_PATH) return resolve(process.env.MDT_PIPELINE_PATH);
+  const here = resolve(process.cwd(), "mydevtodos.yaml");
+  if (existsSync(here)) return here;
+  return fileURLToPath(new URL("../../../mydevtodos.yaml", import.meta.url));
+}
+const PIPELINE_PATH = pipelinePath();
 
 export { buildApp, VERSION } from "./app.js";
 

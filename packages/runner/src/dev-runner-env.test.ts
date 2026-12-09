@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { runnerChildEnv } from "../../../scripts/dev-runner.mjs";
+import { runnerChildEnv } from "./dev-runner-env.js";
 
 const launcher = fileURLToPath(new URL("../../../scripts/dev-runner.mjs", import.meta.url));
+const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const roots: string[] = [];
 
 afterEach(async () => {
@@ -48,7 +49,8 @@ require("node:fs").writeFileSync(${JSON.stringify(dump)}, JSON.stringify({ args:
 `,
     );
     await chmod(join(bin, "npm"), 0o755);
-    const result = spawnSync("node", [launcher], {
+    const result = spawnSync(process.execPath, ["--import", "tsx", launcher], {
+      cwd: repositoryRoot,
       env: {
         PATH: `${bin}:${process.env.PATH ?? ""}`,
         HOME: root,
@@ -71,7 +73,8 @@ require("node:fs").writeFileSync(${JSON.stringify(dump)}, JSON.stringify({ args:
   });
 
   it("stops with a message when the implementer's secret is missing", () => {
-    const result = spawnSync("node", [launcher], {
+    const result = spawnSync(process.execPath, ["--import", "tsx", launcher], {
+      cwd: repositoryRoot,
       env: { PATH: process.env.PATH ?? "", MDT_RUNNER_SETUP_TOKEN: "operator-secret" },
       encoding: "utf8",
     });

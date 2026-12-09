@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "build": "npm run build --workspace @mydevtodos/protocol && npm run build --workspace @mydevtodos/storage && npm run build --workspace @mydevtodos/pipeline && npm run build --workspace @mydevtodos/adapters-claude && npm run build --workspace @mydevtodos/core && npm run build --workspace @mydevtodos/web && npm run build --workspace @mydevtodos/control-plane && npm run build --workspace @mydevtodos/runner && npm run build --workspace @mydevtodos/cli",
-    "dev": "concurrently -k -n control-plane,runner -c blue,green \"npm run dev -w @mydevtodos/control-plane\" \"node scripts/dev-runner.mjs\"",
+    "dev": "concurrently -k -n control-plane,runner -c blue,green \"npm run dev -w @mydevtodos/control-plane\" \"tsx scripts/dev-runner.mjs\"",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "npm run test --workspaces --if-present",
