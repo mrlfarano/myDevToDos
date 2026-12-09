@@ -125,10 +125,18 @@ describe("git authentication", () => {
   });
 
   it("adds no credential when there is no token", () => {
-    const anonymous = gitAuthEnv(null);
-    expect(anonymous.GIT_TERMINAL_PROMPT).toBe("0");
-    expect(anonymous.GIT_CONFIG_COUNT).toBeUndefined();
-    expect(anonymous.GIT_CONFIG_VALUE_0).toBeUndefined();
+    // Whatever git configuration the test process inherited (a sandbox may inject
+    // GIT_CONFIG_*), the function adds none of its own without a token.
+    const inherited = Object.entries(process.env).filter(([key]) => key.startsWith("GIT_CONFIG_"));
+    for (const [key] of inherited) delete process.env[key];
+    try {
+      const anonymous = gitAuthEnv(null);
+      expect(anonymous.GIT_TERMINAL_PROMPT).toBe("0");
+      expect(anonymous.GIT_CONFIG_COUNT).toBeUndefined();
+      expect(anonymous.GIT_CONFIG_VALUE_0).toBeUndefined();
+    } finally {
+      for (const [key, value] of inherited) process.env[key] = value;
+    }
   });
 
   it("uses the configured pull request base and defaults to main", () => {
