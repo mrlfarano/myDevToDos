@@ -1,6 +1,7 @@
 # Deploy to Hammer
 
-SSH: `hammer` (`la@hammer`, the tailnet name; macOS arm64, nvm Node 24).  
+SSH: `hammer` (`la@hammer`, the tailnet name; macOS arm64, nvm Node 24).
+
 **Public UI / GitHub App:** [https://hammer-1.tailf3701e.ts.net](https://hammer-1.tailf3701e.ts.net) via **Tailscale Funnel** → local control plane **:9080**.
 
 ## Tailscale Funnel (required for GitHub App)

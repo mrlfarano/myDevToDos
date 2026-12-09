@@ -35,7 +35,7 @@ MDT_RUNNER_SETUP_TOKEN=dev-setup-token \
 MDT_IMPLEMENTER_SETUP_TOKEN=dev-implementer-setup-token npm run dev   # your own values outside a throwaway checkout
 ```
 
-Without `MDT_RUNNER_SETUP_TOKEN` the control plane answers 503 on operator routes. `npm run dev` starts the runner through `scripts/dev-runner.mjs`, which removes `MDT_RUNNER_SETUP_TOKEN` from the runner's environment and stops with a message when `MDT_IMPLEMENTER_SETUP_TOKEN` is unset: the runner of the documented launcher never holds the operator secret. (A runner started by hand falls back to `MDT_RUNNER_SETUP_TOKEN` for registration when `MDT_IMPLEMENTER_SETUP_TOKEN` is unset: the rule for a checkout that predates the split; Compose, the Hammer scripts and this launcher do not use it.)
+Without `MDT_RUNNER_SETUP_TOKEN` the control plane answers 503 on operator routes. `npm run dev` starts the runner through `scripts/dev-runner.mjs`, which removes `MDT_RUNNER_SETUP_TOKEN` (and the enrollment secret of the other role) from the runner's environment and stops with a message when the runner's own secret is unset: `MDT_IMPLEMENTER_SETUP_TOKEN` for the implementer it starts by default, `MDT_REVIEWER_SETUP_TOKEN` with `MDT_RUNNER_ROLE=reviewer`. The runner of the documented launcher never holds the operator secret. (A runner started by hand falls back to `MDT_RUNNER_SETUP_TOKEN` for registration when `MDT_IMPLEMENTER_SETUP_TOKEN` is unset: the rule for a checkout that predates the split; Compose, the Hammer scripts and this launcher do not use it.)
 
 In another terminal:
 

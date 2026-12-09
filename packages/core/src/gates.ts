@@ -55,12 +55,6 @@ export function ciMaxAgeMs(): number {
 }
 /** Whether a stored CI success is still current; see `canLeaveVerify`. */
 export function ciEvidenceCurrent(updatedAt: string | null, now = Date.now()): boolean {
-  const appConfigured = Boolean(
-    process.env.GITHUB_APP_ID &&
-      process.env.GITHUB_APP_PRIVATE_KEY &&
-      process.env.GITHUB_APP_INSTALLATION_ID,
-  );
-  if (!appConfigured) return true;
   const age = updatedAt ? now - Date.parse(updatedAt) : Number.POSITIVE_INFINITY;
   return Number.isFinite(age) && age >= 0 && age <= ciMaxAgeMs();
 }

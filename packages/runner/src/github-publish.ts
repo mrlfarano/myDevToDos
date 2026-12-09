@@ -37,22 +37,30 @@ export function prBaseBranch(): string {
 }
 
 /**
- * Git environment for one command. With a token, the credential goes through a
- * config variable in the environment, never into the remote URL, the process list or an
- * error message.
+ * Git environment for one command.
+ *
+ * With a token (a run's own installation token): the isolated environment of
+ * `anonymousGitEnv()` plus exactly that credential, through a config variable in the
+ * environment, never into the remote URL, the process list or an error message. The
+ * runner user's Git configuration (global, system, `insteadOf` rewrites, credential
+ * helpers) never travels with it, so a configured origin address is fetched as
+ * configured.
+ *
+ * Without a token: the environment of `MDT_PUBLISH_MODE=gh`, where the operator chose
+ * the git credentials of the runner's user on purpose; the runner still leaves out what
+ * the agent is not given (a socket, a Git variable of the harness).
  */
 export function gitAuthEnv(token?: string | null): NodeJS.ProcessEnv {
-  // The runner's own Git and SSH configuration never travels with a command of the
-  // runner: what an agent is not given (a socket, a Git variable of the harness) is
-  // not given to Git either.
-  const env: NodeJS.ProcessEnv = buildAgentEnv(process.env, { GIT_TERMINAL_PROMPT: "0" });
   if (token) {
     const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
-    env.GIT_CONFIG_COUNT = "1";
-    env.GIT_CONFIG_KEY_0 = "http.extraHeader";
-    env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
+    return {
+      ...anonymousGitEnv(),
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "http.extraHeader",
+      GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}`,
+    };
   }
-  return env;
+  return buildAgentEnv(process.env, { GIT_TERMINAL_PROMPT: "0" });
 }
 
 /** Git hooks of the repository are not run for a push made by the runner. */

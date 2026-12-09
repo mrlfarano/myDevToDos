@@ -387,6 +387,58 @@ describe("verify gate", () => {
     }
   });
 
+  it("applies the same maximum age to CI read with a token and no App", () => {
+    // The age limit belongs to the evidence, not to the credential that read it.
+    const names = [
+      "GITHUB_APP_ID",
+      "GITHUB_APP_PRIVATE_KEY",
+      "GITHUB_APP_INSTALLATION_ID",
+      "GITHUB_TOKEN",
+    ];
+    const previous = names.map((name) => [name, process.env[name]] as const);
+    for (const name of names) delete process.env[name];
+    process.env.GITHUB_TOKEN = "a-token-of-the-user";
+    try {
+      const storage = openStorage(":memory:");
+      const id = "github:23";
+      storage.db
+        .prepare(
+          `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+           VALUES (?, 'github', '23', 't', 'criteria', ?, 'verify', ?, 0, datetime('now'))`,
+        )
+        .run(id, criteriaDigest("x", "criteria"), criteriaDigest("x", "criteria"));
+      storage.db
+        .prepare(
+          `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+           VALUES (?, 1, 'u', 'abc23ab', 'b', datetime('now'))`,
+        )
+        .run(id);
+      recordCiStatus(storage, id, "abc23ab", "success");
+      recordVerdict(
+        storage,
+        id,
+        "abc23ab",
+        "reviewer",
+        "pass",
+        "r",
+        undefined,
+        undefined,
+        reviewerRun(storage, id),
+      );
+      storage.db
+        .prepare("UPDATE gate_ci_cache SET updated_at = ? WHERE work_item_id = ?")
+        .run(new Date(Date.now() - 24 * 60 * 60_000).toISOString(), id);
+      const stale = canLeaveVerify(storage, id);
+      expect(stale.allowed).toBe(false);
+      if (!stale.allowed) expect(stale.missing).toEqual(["ci_success"]);
+    } finally {
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
   it("returns review_entered when gate allows label move to review", () => {
     const storage = openStorage(":memory:");
     const id = "github:10";

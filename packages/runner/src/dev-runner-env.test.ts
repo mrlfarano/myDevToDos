@@ -29,6 +29,42 @@ describe("the runner child of npm run dev", () => {
     });
   });
 
+  it("gives a reviewer runner its own secret and neither of the others", () => {
+    const env = runnerChildEnv(
+      {
+        PATH: "/bin",
+        MDT_RUNNER_SETUP_TOKEN: "operator-secret",
+        MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+        MDT_REVIEWER_SETUP_TOKEN: "reviewer-secret",
+        MDT_RUNNER_ROLE: "reviewer",
+      },
+      "reviewer",
+    );
+    expect(env).toEqual({
+      PATH: "/bin",
+      MDT_RUNNER_ROLE: "reviewer",
+      MDT_REVIEWER_SETUP_TOKEN: "reviewer-secret",
+    });
+    expect(() =>
+      runnerChildEnv(
+        {
+          MDT_RUNNER_SETUP_TOKEN: "operator-secret",
+          MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+        },
+        "reviewer",
+      ),
+    ).toThrow("MDT_REVIEWER_SETUP_TOKEN is not set");
+  });
+
+  it("gives an implementer runner no reviewer secret", () => {
+    const env = runnerChildEnv({
+      MDT_RUNNER_SETUP_TOKEN: "operator-secret",
+      MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+      MDT_REVIEWER_SETUP_TOKEN: "reviewer-secret",
+    });
+    expect(env).toEqual({ MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret" });
+  });
+
   it("refuses to start without the implementer's secret, whatever else is set", () => {
     expect(() => runnerChildEnv({ MDT_RUNNER_SETUP_TOKEN: "operator-secret" })).toThrow(
       "never with the operator's",

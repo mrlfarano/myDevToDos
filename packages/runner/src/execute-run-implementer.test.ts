@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -13,7 +14,26 @@ const session = vi.hoisted(() => ({
   commitsOverlay: false,
   keepFails: false,
   throws: false,
+  writesIgnored: false,
+  writesNotes: false,
 }));
+// Publication itself is replaced: the runner's commit is pushed by a stand-in that
+// reports the pull request, so no network is involved.
+const published = vi.hoisted(() => [] as { headSha: string }[]);
+vi.mock("./github-publish.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./github-publish.js")>();
+  return {
+    ...actual,
+    pushBranchAndOpenDraftPr: async (params: { repoRoot: string }) => {
+      const { stdout } = await promisify(execFile)("git", ["rev-parse", "HEAD"], {
+        cwd: params.repoRoot,
+      });
+      const headSha = stdout.trim();
+      published.push({ headSha });
+      return { url: "https://github.com/org/repo/pull/7", number: 7, headSha, base: "main" };
+    },
+  };
+});
 vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@mydevtodos/adapters-claude")>();
   return {
@@ -28,6 +48,15 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
         const agent = ["-c", "user.name=agent", "-c", "user.email=agent@example.com"];
         await git("git", [...agent, "add", "-A"], { cwd: options.cwd });
         await git("git", [...agent, "commit", "-q", "-m", "agent"], { cwd: options.cwd });
+      }
+      if (session.writesIgnored) {
+        // A draft where the repository ignores everything (its data directory).
+        await mkdir(join(options.cwd, "data"), { recursive: true });
+        await writeFile(join(options.cwd, "data", "acceptance-draft.md"), "what I checked\n");
+      }
+      if (session.writesNotes) {
+        await mkdir(join(options.cwd, ".agents"), { recursive: true });
+        await writeFile(join(options.cwd, ".agents", "review-notes.md"), "notes\n");
       }
       if (session.throws) throw new Error("claude: command not found");
       return {
@@ -72,6 +101,9 @@ beforeEach(() => {
   session.commitsOverlay = false;
   session.keepFails = false;
   session.throws = false;
+  session.writesIgnored = false;
+  session.writesNotes = false;
+  published.length = 0;
 });
 
 afterEach(async () => {
@@ -89,6 +121,9 @@ async function makeRepo(): Promise<string> {
   const repo = root;
   await execFileAsync("git", ["init", "-q", "-b", "main"], { cwd: repo });
   await writeFile(join(root, "a.txt"), "a");
+  // The rules of the project repository: its data directory and build output are ignored.
+  await writeFile(join(root, ".gitignore"), "data/\nnode_modules/\ndist/\n");
+  await execFileAsync("git", ["add", ".gitignore"], { cwd: root });
   await execFileAsync("git", ["add", "a.txt"], { cwd: root });
   await execFileAsync(
     "git",
@@ -127,6 +162,65 @@ it("keeps the agent's work unpublished when the runner cannot publish it", async
   expect(error?.payload).toMatchObject({ reason: "publish_not_configured", workspaceKept: true });
   // Nothing was removed: the work waits for a person.
   expect(removed).toEqual([]);
+});
+
+it("keeps a file the repository ignores when the session fails after writing it", async () => {
+  // A rule of .gitignore is not consent to delete what an agent wrote.
+  session.writesIgnored = true;
+  session.throws = true;
+  removed.length = 0;
+  process.env.MDT_REPO_ROOT = await makeRepo();
+
+  const result = await executeRun(assignment("run-84000000"), "runner-token");
+
+  expect(result.status).toBe("failed");
+  expect(result.workspacePath).not.toBeNull();
+  expect(existsSync(join(result.workspacePath ?? "", "data", "acceptance-draft.md"))).toBe(true);
+  expect(result.events.find((event) => event.eventType === "error")?.payload).toMatchObject({
+    reason: "agent_session_error",
+    workspaceKept: true,
+  });
+  expect(existsSync(join(dirname(result.workspacePath ?? ""), "keep"))).toBe(true);
+  expect(removed).toEqual([]);
+});
+
+it("keeps the files that are not part of the published candidate", async () => {
+  session.writes = true;
+  session.writesNotes = true;
+  removed.length = 0;
+  process.env.MDT_REPO_ROOT = await makeRepo();
+  process.env.GITHUB_OWNER = "org";
+  process.env.GITHUB_REPO = "repo";
+  // A control plane that issues a token for this run.
+  const controlPlane = createServer((request, response) => {
+    if (request.url?.startsWith("/api/v1/github/installation-token")) {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ token: "installation-token" }));
+      return;
+    }
+    response.statusCode = 404;
+    response.end("{}");
+  });
+  await new Promise<void>((resolve) => controlPlane.listen(0, "127.0.0.1", resolve));
+  const { port } = controlPlane.address() as { port: number };
+  process.env.MDT_CONTROL_PLANE_URL = `http://127.0.0.1:${port}`;
+  try {
+    const result = await executeRun(assignment("run-85000000"), "runner-token");
+
+    expect(published).toHaveLength(1);
+    expect(result.status).toBe("succeeded");
+    expect(result.pullRequest?.number).toBe(7);
+    // The candidate carries the committed answer, not the note; the note is still there.
+    expect(result.workspacePath).not.toBeNull();
+    expect(existsSync(join(result.workspacePath ?? "", "answer.ts"))).toBe(true);
+    expect(existsSync(join(result.workspacePath ?? "", ".agents", "review-notes.md"))).toBe(true);
+    expect(existsSync(join(dirname(result.workspacePath ?? ""), "keep"))).toBe(true);
+    expect(removed).toEqual([]);
+    const left = result.events.find((event) => event.eventType === "candidate.files_left");
+    expect(left?.payload).toMatchObject({ files: [".agents/review-notes.md"] });
+  } finally {
+    controlPlane.close();
+  }
 });
 
 it("removes the worktree when the agent produced nothing on top of its starting commit", async () => {

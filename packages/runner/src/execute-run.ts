@@ -1,6 +1,11 @@
 import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
-import { commitAgentChanges, hasUnpublishedChanges, overlayFilesInDiff } from "./agent-commit.js";
+import {
+  commitAgentChanges,
+  filesOutsideTheTree,
+  hasUnpublishedChanges,
+  overlayFilesInDiff,
+} from "./agent-commit.js";
 import { pushBranchAndOpenDraftPr } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
 import { writePreparedClaudeConfig } from "./prepared-settings.js";
@@ -360,11 +365,30 @@ export async function executeRun(
       });
       headSha = pr.headSha;
       published = true;
+      // A published candidate is what was committed; files the agent left outside
+      // the commit (notes, drafts, anything excluded from the candidate) are not
+      // published with it. They stay where they are, in a kept worktree.
+      const left = await filesOutsideTheTree(workspace.path).catch(() => ["?"]);
+      if (left.length > 0) {
+        await keepWorkspace(
+          workspace.path,
+          `files_not_published: ${left.length} file(s) of the agent are not part of the candidate`,
+        ).catch(() => undefined);
+        kept = true;
+        events.push({
+          eventType: "candidate.files_left",
+          payload: {
+            message: `the candidate is published; ${left.length} file(s) of the agent are not part of it and remain in ${workspace.path} (branch ${workspace.branch}): ${left.slice(0, 20).join(", ")}${left.length > 20 ? ", …" : ""}`,
+            files: left.slice(0, 200),
+            workspacePath: workspace.path,
+          },
+        });
+      }
       return {
         ...base,
         status: "succeeded",
         headSha,
-        workspacePath: null,
+        workspacePath: kept ? workspace.path : null,
         pullRequest: {
           url: pr.url,
           number: pr.number,

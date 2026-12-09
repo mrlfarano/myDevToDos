@@ -28,11 +28,50 @@ export async function overlayFilesInDiff(worktreePath: string, baseSha: string):
 }
 /** What the runner installs into every worktree before a session; not the agent's work. */
 const RUNNER_INSTALLED = [".claude", ".mcp.json"];
+/**
+ * Ignored output a command of the agent regenerates (dependencies and build results):
+ * not kept, whatever else is true of the worktree. Every other ignored file is work:
+ * a rule of the repository's `.gitignore` is not consent to delete what an agent wrote
+ * there (`data/` is ignored in this repository and holds the board's database).
+ */
+const REGENERABLE_IGNORED = ["node_modules/", "dist/", "coverage/"];
+
+/**
+ * Files of the worktree that are not part of the committed tree: changed, added and
+ * untracked files, and ignored files other than what the runner installs and what a
+ * build regenerates. Listed with their status (`!!` for ignored).
+ */
+export async function filesOutsideTheTree(worktreePath: string): Promise<string[]> {
+  const { stdout } = await execFileAsync(
+    "git",
+    [
+      ...NO_HOOKS,
+      "status",
+      "--porcelain",
+      "--untracked-files=all",
+      "--ignored",
+      "--",
+      ".",
+      ...RUNNER_INSTALLED.map((path) => `:(exclude)${path}`),
+    ],
+    { cwd: worktreePath, maxBuffer: 16 * 1024 * 1024 },
+  );
+  const files: string[] = [];
+  for (const line of stdout.split("\n")) {
+    if (line.length < 4) continue;
+    const path = line.slice(3).split(" -> ").pop() ?? "";
+    if (!path) continue;
+    if (REGENERABLE_IGNORED.some((prefix) => path.startsWith(prefix))) continue;
+    files.push(path);
+  }
+  return files;
+}
 
 /**
  * Why the worktree holds unpublished work, or null when it holds none: commits beyond
  * the commit it started from, by whoever made them (a change and its revert are still
- * two commits), or changes and untracked files outside what the runner installed.
+ * two commits), or files outside the tree (changed, untracked, or ignored by the
+ * repository's rules) other than what the runner installed and what a build regenerates.
  */
 export async function unpublishedReason(
   worktreePath: string,
@@ -45,15 +84,7 @@ export async function unpublishedReason(
     });
   const { stdout: ahead } = await git(["rev-list", "--count", `${baseSha}..HEAD`]);
   if (Number(ahead.trim()) > 0) return "it has commits beyond its starting point";
-  const { stdout: status } = await git([
-    "status",
-    "--porcelain",
-    "--untracked-files=all",
-    "--",
-    ".",
-    ...RUNNER_INSTALLED.map((path) => `:(exclude)${path}`),
-  ]);
-  return status.trim().length > 0 ? "it has uncommitted changes" : null;
+  return (await filesOutsideTheTree(worktreePath)).length > 0 ? "it has uncommitted changes" : null;
 }
 
 /** Whether the worktree holds work on top of the commit it started from. */

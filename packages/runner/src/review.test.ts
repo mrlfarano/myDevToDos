@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -182,6 +182,30 @@ describe("git authentication", () => {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
+    }
+  });
+
+  it("fetches the configured address as configured with a token too, whatever the user's git says", () => {
+    // A rewrite rule in the user's global configuration would send the fetch elsewhere.
+    const home = mkdtempSync(join(tmpdir(), "mdt-user-home-"));
+    try {
+      writeFileSync(
+        join(home, ".gitconfig"),
+        '[url "/elsewhere/"]\n\tinsteadOf = "/configured/"\n',
+      );
+      const tokenEnv = { ...gitAuthEnv("token-123"), HOME: home };
+      const shown = spawnSync("git", ["ls-remote", "--get-url", "/configured/origin"], {
+        env: tokenEnv,
+        encoding: "utf8",
+      });
+      expect(shown.stdout.trim()).toBe("/configured/origin");
+      const userGit = spawnSync("git", ["ls-remote", "--get-url", "/configured/origin"], {
+        env: { ...process.env, HOME: home },
+        encoding: "utf8",
+      });
+      expect(userGit.stdout.trim()).toBe("/elsewhere/origin");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 
