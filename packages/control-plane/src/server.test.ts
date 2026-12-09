@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadPipelineFromString } from "@mydevtodos/core";
+import { loadPipelineFromString, recordVerdict } from "@mydevtodos/core";
 import { openStorage } from "@mydevtodos/storage";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "./app.js";
@@ -26,6 +26,7 @@ describe("control-plane", () => {
     delete process.env.MDT_RUNNER_SETUP_TOKEN;
     delete process.env.MDT_DEV_OPEN_REGISTRATION;
     delete process.env.MDT_REVIEWER_SETUP_TOKEN;
+    delete process.env.MDT_IMPLEMENTER_SETUP_TOKEN;
   });
 
   /** A run result is only accepted from the runner that claimed the run. */
@@ -1235,6 +1236,196 @@ roles:
       .prepare(`SELECT verdict, run_id FROM verdicts WHERE work_item_id = ? AND commit_sha = ?`)
       .all(workItemId, headSha) as { verdict: string; run_id: string | null }[];
     expect(stored).toEqual([{ verdict: "pass", run_id: held?.runId }]);
+  });
+
+  /** A Verify item with a candidate head and CI success, claimed by the test reviewer. */
+  const claimedReviewerRun = async (hostId: string) => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      `
+version: 0
+stages:
+  - name: Verify
+    kind: mixed
+    role: reviewer
+roles:
+  reviewer:
+    runtime: claude-code
+`,
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const workItemId = `github:${hostId}`;
+    const headSha = `head${hostId}abc`;
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: REVIEWER_OPERATOR,
+      payload: { name: "rev", token: "rev-secret", runnerRole: "reviewer" },
+    });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
+      payload: {
+        host: "github",
+        hostId,
+        title: "Replay",
+        body: "Criteria",
+        labels: ["agent:delegate", "stage:verify"],
+      },
+    });
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 9, 'https://example/pr/9', ?, 'mdt/${hostId}', datetime('now'))`,
+      )
+      .run(workItemId, headSha);
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/gates/ci",
+      headers: OPERATOR,
+      payload: {
+        workItemId,
+        headSha,
+        checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+      },
+    });
+    const held = await claimFirstRun("rev-secret");
+    if (!held?.runId) throw new Error("no run was claimed");
+    return { storage, workItemId, headSha, runId: held.runId };
+  };
+
+  it("keeps a newer verdict when an older run result is delivered again", async () => {
+    const { storage, workItemId, headSha, runId } = await claimedReviewerRun("97");
+    const runnerHeaders = { authorization: "Bearer rev-secret" };
+    const deliver = () =>
+      app.inject({
+        method: "POST",
+        url: `/api/v1/runs/${runId}/complete`,
+        headers: runnerHeaders,
+        payload: { status: "succeeded", headSha, verdict: { verdict: "pass", commitSha: headSha } },
+      });
+
+    expect((await deliver()).statusCode).toBe(200);
+    // A later reviewer run judged the same commit again, and rejected it.
+    recordVerdict(
+      storage,
+      workItemId,
+      headSha,
+      "reviewer",
+      "fail",
+      "rev",
+      "A later run found the criterion unmet.",
+      undefined,
+      "run-later",
+    );
+
+    const again = await deliver();
+
+    expect((again.json() as { duplicate: boolean }).duplicate).toBe(true);
+    const stored = storage.db
+      .prepare(`SELECT verdict, run_id FROM verdicts WHERE work_item_id = ? AND commit_sha = ?`)
+      .all(workItemId, headSha) as { verdict: string; run_id: string | null }[];
+    expect(stored).toEqual([{ verdict: "fail", run_id: "run-later" }]);
+
+    // The standalone route does not overwrite a verdict either.
+    const standalone = await app.inject({
+      method: "POST",
+      url: "/api/v1/verdicts",
+      headers: runnerHeaders,
+      payload: { workItemId, commitSha: headSha, verdict: "pass" },
+    });
+    expect(standalone.statusCode).toBe(409);
+    expect((standalone.json() as { error: string }).error).toBe("verdict_exists");
+  });
+
+  it("answers 400 for a result whose status is not a terminal status", async () => {
+    const { storage, headSha, runId } = await claimedReviewerRun("98");
+    const runnerHeaders = { authorization: "Bearer rev-secret" };
+
+    const refused = await app.inject({
+      method: "POST",
+      url: `/api/v1/runs/${runId}/complete`,
+      headers: runnerHeaders,
+      payload: { status: "finished", headSha },
+    });
+
+    expect(refused.statusCode).toBe(400);
+    expect((refused.json() as { error: string }).error).toBe("invalid_payload");
+    const run = storage.db.prepare(`SELECT status FROM runs WHERE id = ?`).get(runId) as {
+      status: string;
+    };
+    expect(run.status).toBe("running");
+    // The same runner can still finish the run properly.
+    const accepted = await app.inject({
+      method: "POST",
+      url: `/api/v1/runs/${runId}/complete`,
+      headers: runnerHeaders,
+      payload: { status: "succeeded", headSha },
+    });
+    expect(accepted.statusCode).toBe(200);
+  });
+
+  it("refuses a result that arrives after the run's lease expired", async () => {
+    const { storage, workItemId, headSha, runId } = await claimedReviewerRun("99");
+    storage.db
+      .prepare(`UPDATE runs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`)
+      .run(runId);
+
+    const late = await app.inject({
+      method: "POST",
+      url: `/api/v1/runs/${runId}/complete`,
+      headers: { authorization: "Bearer rev-secret" },
+      payload: {
+        status: "succeeded",
+        headSha,
+        verdict: { verdict: "pass", commitSha: headSha },
+      },
+    });
+
+    expect(late.statusCode).toBe(409);
+    expect((late.json() as { error: string }).error).toBe("run_lease_expired");
+    const run = storage.db
+      .prepare(`SELECT status, blocked_reason FROM runs WHERE id = ?`)
+      .get(runId) as { status: string; blocked_reason: string | null };
+    expect(run).toEqual({ status: "failed", blocked_reason: "lease_expired" });
+    expect(
+      storage.db
+        .prepare(`SELECT COUNT(*) AS n FROM verdicts WHERE work_item_id = ?`)
+        .get(workItemId),
+    ).toEqual({ n: 0 });
+  });
+
+  it("registers an implementer with its own secret, which is no operator secret", async () => {
+    process.env.MDT_IMPLEMENTER_SETUP_TOKEN = "impl-setup";
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const register = (token: string, name: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/runners/register",
+        headers: { authorization: `Bearer ${token}` },
+        payload: { name, token: `runner-${name}` },
+      });
+
+    // The runner host holds the runner secret only.
+    expect((await register("impl-setup", "host-a")).statusCode).toBe(200);
+    // The operator token does not register runners once the runner secret is set.
+    expect((await register(SETUP_TOKEN, "host-b")).statusCode).toBe(401);
+    // The runner secret does not open operator routes.
+    const listed = await app.inject({
+      method: "GET",
+      url: "/api/v1/runners",
+      headers: { authorization: "Bearer impl-setup" },
+    });
+    expect(listed.statusCode).toBe(401);
+    expect(
+      (await app.inject({ method: "GET", url: "/api/v1/runners", headers: OPERATOR })).statusCode,
+    ).toBe(200);
+    // Without a runner secret the operator token still registers implementers (existing installs).
+    delete process.env.MDT_IMPLEMENTER_SETUP_TOKEN;
+    expect((await register(SETUP_TOKEN, "host-c")).statusCode).toBe(200);
   });
 
   it("renews a run's lease only from the heartbeat of the runner that owns it", async () => {

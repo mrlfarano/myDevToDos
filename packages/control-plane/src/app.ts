@@ -2,7 +2,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
-import type { VerdictOutcome } from "@mydevtodos/core";
+import type { FinishOutcome, VerdictOutcome } from "@mydevtodos/core";
 import {
   archiveWorkItem,
   authenticateRunner,
@@ -15,6 +15,7 @@ import {
   getCiChecksForHead,
   getPullRequest,
   getReviewerVerdict,
+  hasVerdict,
   ingestIssueSnapshot,
   isValidSetupState,
   listRunEvents,
@@ -98,11 +99,6 @@ function gateView(storage: Storage, workItemId: string) {
     verdict: headSha !== null ? getReviewerVerdict(storage, workItemId, headSha) : null,
   };
 }
-/** Whether a verdict was stored for this reviewer run. */
-function hasVerdictForRun(storage: Storage, runId: string): boolean {
-  return Boolean(storage.db.prepare(`SELECT 1 FROM verdicts WHERE run_id = ? LIMIT 1`).get(runId));
-}
-
 export function buildApp(options: AppOptions): FastifyInstance {
   const { storage, staticRoot, pipelinePath } = options;
   const app = Fastify({ logger: true });
@@ -225,11 +221,13 @@ export function buildApp(options: AppOptions): FastifyInstance {
       const role = request.body.runnerRole ?? "implementer";
       const provided = bearerToken(request.headers.authorization);
       // A reviewer verdict can open the Verify gate, so reviewer runners register with a
-      // secret that no implementer runner holds.
+      // secret that no implementer runner holds. An implementer runner registers with
+      // its own secret when one is set (MDT_IMPLEMENTER_SETUP_TOKEN): the operator token
+      // authorizes administration too, and a runner host should not hold it.
       const expected =
         role === "reviewer"
           ? process.env.MDT_REVIEWER_SETUP_TOKEN
-          : process.env.MDT_RUNNER_SETUP_TOKEN;
+          : (process.env.MDT_IMPLEMENTER_SETUP_TOKEN ?? process.env.MDT_RUNNER_SETUP_TOKEN);
       if (!expected) {
         const openRegistration =
           role !== "reviewer" && process.env.MDT_DEV_OPEN_REGISTRATION === "1";
@@ -242,7 +240,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
             message:
               role === "reviewer"
                 ? "Set MDT_REVIEWER_SETUP_TOKEN on the control plane"
-                : SETUP_TOKEN_HINT,
+                : "Set MDT_IMPLEMENTER_SETUP_TOKEN (runner registration only) or MDT_RUNNER_SETUP_TOKEN (registration and operator routes) on the control plane",
           });
         }
       } else if (!tokenMatches(expected, provided)) {
@@ -369,10 +367,11 @@ export function buildApp(options: AppOptions): FastifyInstance {
         return reply.status(403).send({ error: "run_not_owned" });
       }
       // The verdict is an explicit field bound to a commit; nothing is inferred from
-      // transcript text. A verdict counts only from a successful run for the commit the
-      // runner was handed. It is stored in the same transaction as the run's end, so a
-      // result is never half-recorded; a redelivered result repairs a verdict that an
-      // earlier delivery could not write.
+      // transcript text. A verdict counts only from a successful run for the commit and
+      // criteria the runner was handed, which the run row records. It is stored in the
+      // same transaction as the run's end, so a result is never half-recorded; a
+      // redelivered result repairs a verdict that is missing altogether and never
+      // replaces one that another run recorded for this commit meanwhile.
       const stored: { verdict: VerdictOutcome | null } = { verdict: null };
       const outcome = finishRun(
         storage,
@@ -380,27 +379,32 @@ export function buildApp(options: AppOptions): FastifyInstance {
         run.work_item_id,
         request.body,
         (result) => {
-          if (!request.body.verdict) return;
-          if (result.duplicate && result.status !== "succeeded") return;
-          if (result.duplicate && hasVerdictForRun(storage, request.params.runId)) return;
-          stored.verdict = recordReviewerVerdict(
-            storage,
-            runner,
-            run.work_item_id,
-            request.body.verdict,
-            {
-              runStatus: result.duplicate ? "succeeded" : request.body.status,
-              candidateSha: run.head_sha,
-              runId: request.params.runId,
-            },
-          );
+          const input = request.body.verdict;
+          if (!input) return;
+          if (result.duplicate) {
+            if (result.status !== "succeeded") return;
+            if (
+              typeof input.commitSha === "string" &&
+              hasVerdict(storage, run.work_item_id, input.commitSha, "reviewer")
+            ) {
+              return;
+            }
+          }
+          stored.verdict = recordReviewerVerdict(storage, runner, run.work_item_id, input, {
+            runId: request.params.runId,
+          });
         },
       );
       if (!outcome.ok) {
-        return reply.status(outcome.error === "run_not_found" ? 404 : 409).send({
-          error: outcome.error,
-          status: outcome.status,
-        });
+        const httpStatus: Record<Extract<FinishOutcome, { ok: false }>["error"], number> = {
+          run_not_found: 404,
+          invalid_payload: 400,
+          run_already_finished: 409,
+          run_lease_expired: 409,
+        };
+        return reply
+          .status(httpStatus[outcome.error])
+          .send({ error: outcome.error, status: outcome.status });
       }
       if (outcome.duplicate) return { ok: true, duplicate: true };
       await syncCiForWorkItem(storage, run.work_item_id);
@@ -500,6 +504,10 @@ export function buildApp(options: AppOptions): FastifyInstance {
         .status(403)
         .send({ error: unfinished.n > 0 ? "reviewer_run_not_finished" : "no_reviewer_run" });
     }
+    if (hasVerdict(storage, request.body.workItemId, request.body.commitSha, "reviewer")) {
+      // One decision per commit: a standalone write never replaces a recorded verdict.
+      return reply.status(409).send({ error: "verdict_exists" });
+    }
     const result = recordReviewerVerdict(
       storage,
       runner,
@@ -509,7 +517,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
         commitSha: request.body.commitSha,
         details: request.body.details,
       },
-      { runStatus: "succeeded", candidateSha: run.head_sha, runId: run.id },
+      { runId: run.id },
     );
     if (!result?.accepted) return reply.status(403).send({ error: result?.reason ?? "refused" });
     await syncCiForWorkItem(storage, request.body.workItemId);
