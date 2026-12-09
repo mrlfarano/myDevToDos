@@ -167,4 +167,16 @@ ALTER TABLE runs ADD COLUMN criteria_sha256 TEXT;
 -- gate only while the same checks are required.
 ALTER TABLE gate_ci_cache ADD COLUMN required_checks_json TEXT;
 `,
+  `
+-- How a cached CI status was earned. 2: every required check was read as a success
+-- and GitHub Actions reported its suites complete. A row from before this column
+-- carries no version, so nobody can say which checks ran: its success is not one.
+ALTER TABLE gate_ci_cache ADD COLUMN evidence_version INTEGER;
+`,
+  `
+-- Its own entry, so that it runs on every start: the entry above stops at its first
+-- statement once the column exists. A success without a version is from before the
+-- rule that CI is complete when GitHub Actions says so; the code writes none.
+UPDATE gate_ci_cache SET status = 'unknown' WHERE status = 'success' AND evidence_version IS NULL;
+`,
 ];

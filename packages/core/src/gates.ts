@@ -85,24 +85,32 @@ export function canLeaveVerify(
   if (!authorization.valid) missing.push("authorization");
   const ci = storage.db
     .prepare(
-      `SELECT status, updated_at, required_checks_json FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`,
+      `SELECT status, updated_at, required_checks_json, evidence_version FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`,
     )
     .get(workItemId, headSha ?? "") as
     | {
         status: string;
         updated_at: string | null;
         required_checks_json: string | null;
+        evidence_version: number | null;
       }
     | undefined;
   // A success counts only while it is current: with a GitHub App the control plane
   // re-reads CI for every gate item on every pass, so a success nobody refreshed is
   // evidence of a read that stopped, not of the head as it is now. And it counts only
   // under the checks required now: a success earned before the list was set or
-  // changed says nothing about the checks required since.
+  // changed says nothing about the checks required since. And it counts only when
+  // the status was earned under the rule that CI is complete when GitHub Actions says
+  // so (evidence version 2): a success stored before that rule is no evidence.
   const required = configuredRequiredCiChecks();
   const underRequiredChecks =
     required !== null && ci?.required_checks_json === JSON.stringify(required);
-  if (ci?.status !== "success" || !underRequiredChecks || !ciEvidenceCurrent(ci.updated_at)) {
+  if (
+    ci?.status !== "success" ||
+    !underRequiredChecks ||
+    ci.evidence_version !== CI_EVIDENCE_VERSION ||
+    !ciEvidenceCurrent(ci.updated_at)
+  ) {
     missing.push("ci_success");
   }
   if (missing.length > 0) {
@@ -169,6 +177,9 @@ export function hasVerdict(
       .get(workItemId, commitSha, role) !== undefined
   );
 }
+/** The rule a cached CI status was earned under; see the schema's last migration. */
+export const CI_EVIDENCE_VERSION = 2;
+
 export function recordCiStatus(
   storage: Storage,
   workItemId: string,
@@ -180,11 +191,18 @@ export function recordCiStatus(
 ): void {
   storage.db
     .prepare(
-      `INSERT INTO gate_ci_cache (work_item_id, head_sha, status, required_checks_json, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(work_item_id, head_sha) DO UPDATE SET status = excluded.status, required_checks_json = excluded.required_checks_json, updated_at = excluded.updated_at`,
+      `INSERT INTO gate_ci_cache (work_item_id, head_sha, status, required_checks_json, evidence_version, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(work_item_id, head_sha) DO UPDATE SET status = excluded.status, required_checks_json = excluded.required_checks_json, evidence_version = excluded.evidence_version, updated_at = excluded.updated_at`,
     )
-    .run(workItemId, headSha, status, JSON.stringify(requiredChecks), new Date().toISOString());
+    .run(
+      workItemId,
+      headSha,
+      status,
+      JSON.stringify(requiredChecks),
+      CI_EVIDENCE_VERSION,
+      new Date().toISOString(),
+    );
 }
 export type ReviewerVerdict = {
   verdict: "pass" | "fail";

@@ -332,6 +332,44 @@ describe("verify gate", () => {
     storage.db.close();
   });
 
+  it("does not count a CI success stored before CI completion was required", () => {
+    // A success from before the rule that GitHub Actions must report its suites
+    // complete carries no evidence version: it is not a success under the rule now.
+    const storage = openStorage(":memory:");
+    const id = "github:23";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '23', 't', 'criteria', ?, 'verify', ?, 0, datetime('now'))`,
+      )
+      .run(id, criteriaDigest("x", "criteria"), criteriaDigest("x", "criteria"));
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'u', 'abc23ab', 'b', datetime('now'))`,
+      )
+      .run(id);
+    recordVerdict(
+      storage,
+      id,
+      "abc23ab",
+      "reviewer",
+      "pass",
+      "r",
+      undefined,
+      undefined,
+      reviewerRun(storage, id),
+    );
+    recordCiStatus(storage, id, "abc23ab", "success");
+    expect(canLeaveVerify(storage, id).allowed).toBe(true);
+    storage.db.prepare(`UPDATE gate_ci_cache SET evidence_version = NULL`).run();
+    expect(canLeaveVerify(storage, id)).toMatchObject({
+      allowed: false,
+      missing: ["ci_success"],
+    });
+    storage.db.close();
+  });
+
   it("does not count a CI success that nobody confirmed within the maximum age", () => {
     // With an App configured, CI is read from GitHub: a success older than the cache's
     // maximum age says nothing about the head now, and stops counting until a read.
