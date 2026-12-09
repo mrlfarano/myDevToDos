@@ -455,7 +455,13 @@ export async function executeRun(
       const tip = publishedSha ?? workspace.baseSha;
       let refs: string[] | null = null;
       try {
-        refs = await preserveHistory(repoRoot, workspace.path, assignment.runId, tip);
+        refs = await preserveHistory(
+          repoRoot,
+          workspace.path,
+          assignment.runId,
+          tip,
+          workspace.branch,
+        );
       } catch (error) {
         events.push({
           eventType: "error",

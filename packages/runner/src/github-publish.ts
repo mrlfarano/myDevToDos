@@ -66,23 +66,48 @@ export function gitAuthEnv(token?: string | null): NodeJS.ProcessEnv {
 /** Git hooks of the repository are not run for a push made by the runner. */
 const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 
+async function remoteHead(
+  repoRoot: string,
+  url: string,
+  branch: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "git",
+    [...NO_HOOKS, "ls-remote", url, `refs/heads/${branch}`],
+    { cwd: repoRoot, env },
+  );
+  return stdout.split("\t")[0]?.trim() ?? "";
+}
+
+/**
+ * Pushes the selected commit to the branch and reads the remote back: the candidate
+ * the run reports is the commit the remote branch holds, in every publication mode.
+ * A remote that ends up elsewhere is a failed publication, never a reported one.
+ */
 export async function pushBranchWithToken(params: {
   repoRoot: string;
   branch: string;
   owner: string;
   repo: string;
   token: string;
+  sha?: string;
 }): Promise<void> {
-  await execFileAsync(
-    "git",
-    [
-      ...NO_HOOKS,
-      "push",
-      `https://github.com/${params.owner}/${params.repo}.git`,
-      `HEAD:${params.branch}`,
-    ],
-    { cwd: params.repoRoot, env: gitAuthEnv(params.token) },
-  );
+  const sha =
+    params.sha ??
+    (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: params.repoRoot })).stdout.trim();
+  const url = `https://github.com/${params.owner}/${params.repo}.git`;
+  const env = gitAuthEnv(params.token);
+  await execFileAsync("git", [...NO_HOOKS, "push", url, `${sha}:refs/heads/${params.branch}`], {
+    cwd: params.repoRoot,
+    env,
+  });
+  const remote = await remoteHead(params.repoRoot, url, params.branch, env);
+  if (remote !== sha) {
+    throw new Error(
+      `the remote branch ${params.branch} holds ${remote || "nothing"}, not the candidate ${sha}; the candidate is not published`,
+    );
+  }
 }
 
 export async function pushBranchAndOpenDraftPr(params: {
@@ -108,6 +133,7 @@ export async function pushBranchAndOpenDraftPr(params: {
       owner: params.owner,
       repo: params.repo,
       token: params.installationToken,
+      sha,
     });
     const pr = await createDraftPullRequest({
       owner: params.owner,
@@ -129,10 +155,20 @@ export async function pushBranchAndOpenDraftPr(params: {
       "no installation token for publishing and MDT_PUBLISH_MODE is not gh: nothing was published with other credentials",
     );
   }
-  await execFileAsync("git", [...NO_HOOKS, "push", "-u", "origin", params.branch], {
-    cwd: params.repoRoot,
-    env: gitAuthEnv(),
-  });
+  // The commit the run reports, not whatever the local branch points at: the checkout
+  // may sit elsewhere (a detached candidate), and the remote must hold what is reported.
+  const ghEnv = gitAuthEnv();
+  await execFileAsync(
+    "git",
+    [...NO_HOOKS, "push", "-u", "origin", `${sha}:refs/heads/${params.branch}`, "--force"],
+    { cwd: params.repoRoot, env: ghEnv },
+  );
+  const remote = await remoteHead(params.repoRoot, "origin", params.branch, ghEnv);
+  if (remote !== sha) {
+    throw new Error(
+      `the remote branch ${params.branch} holds ${remote || "nothing"}, not the candidate ${sha}; the candidate is not published`,
+    );
+  }
   const { stdout } = await execFileAsync(
     "gh",
     [

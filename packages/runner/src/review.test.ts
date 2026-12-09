@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -26,7 +26,12 @@ import {
   unpublishedReason,
 } from "./agent-commit.js";
 import { buildAgentEnv } from "./execute-run.js";
-import { anonymousGitEnv, gitAuthEnv, prBaseBranch } from "./github-publish.js";
+import {
+  anonymousGitEnv,
+  gitAuthEnv,
+  prBaseBranch,
+  pushBranchAndOpenDraftPr,
+} from "./github-publish.js";
 import { prepareCandidate } from "./review-candidate.js";
 import { buildReviewPrompt, parseVerdict } from "./review-prompt.js";
 import {
@@ -280,6 +285,74 @@ async function makeRepo(): Promise<string> {
   );
   return repo;
 }
+
+describe("publication", () => {
+  afterEach(async () => {
+    for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+    delete process.env.MDT_PUBLISH_MODE;
+  });
+
+  it("pushes the commit it reports, in gh mode too, when the checkout sits elsewhere", async () => {
+    // base -> A -> B on the branch, the checkout detached at A: the run reports A,
+    // so the remote branch must hold A, whatever the local branch points at.
+    const root = await mkdtemp(join(tmpdir(), "mdt-publish-"));
+    roots.push(root);
+    const repo = join(root, "repo");
+    const remote = join(root, "remote.git");
+    await mkdir(repo);
+    await execFileAsync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+    await execFileAsync("git", ["init", "-q", "--bare", "-b", "main", remote]);
+    await writeFile(join(repo, "a.txt"), "a");
+    await execFileAsync("git", ["add", "a.txt"], { cwd: repo });
+    const who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    await execFileAsync("git", [...who, "commit", "-q", "-m", "base"], { cwd: repo });
+    await writeFile(join(repo, "a.txt"), "A");
+    await execFileAsync("git", [...who, "commit", "-q", "-am", "A"], { cwd: repo });
+    const { stdout: a } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo });
+    await writeFile(join(repo, "a.txt"), "B");
+    await execFileAsync("git", [...who, "commit", "-q", "-am", "B"], { cwd: repo });
+    await execFileAsync("git", ["remote", "add", "origin", remote], { cwd: repo });
+    await execFileAsync("git", ["checkout", "-q", "--detach", "HEAD~1"], { cwd: repo });
+    // A stand-in for the two `gh` calls.
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    await writeFile(
+      join(bin, "gh"),
+      [
+        "#!/bin/sh",
+        'case "$1 $2" in',
+        '  "pr create") echo "https://github.com/org/repo/pull/7";;',
+        '  "pr view") echo \'{"number":7}\';;',
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    await chmodSync(join(bin, "gh"), 0o755);
+    process.env.MDT_PUBLISH_MODE = "gh";
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${savedPath}`;
+    try {
+      const pr = await pushBranchAndOpenDraftPr({
+        repoRoot: repo,
+        branch: "mdt/github-12/run-12345678",
+        owner: "org",
+        repo: "repo",
+        issueNumber: "12",
+        title: "Add the answer",
+        body: "Criteria",
+      });
+      expect(pr.headSha).toBe(a.trim());
+      const { stdout } = await execFileAsync(
+        "git",
+        ["ls-remote", remote, "refs/heads/mdt/github-12/run-12345678"],
+        { cwd: repo },
+      );
+      expect(stdout.split("\t")[0]).toBe(a.trim());
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+});
 
 describe("stale workspace sweep", () => {
   afterEach(async () => {
@@ -538,6 +611,28 @@ describe("candidate origin", () => {
     expect(existsSync(checkout.transport)).toBe(false);
   });
 
+  it("reads a local repository whose directory ends in .git, from the address as configured", async () => {
+    const repo = await makeRepo();
+    const bare = `${dirname(repo)}/upstream.git`;
+    await execFileAsync("git", ["init", "-q", "--bare", "-b", "main", bare]);
+    await execFileAsync("git", ["remote", "add", "origin", bare], { cwd: repo });
+    // The base is pushed to the bare repository, so the fetch has something to read.
+    await execFileAsync("git", ["push", "-q", bare, "main"], { cwd: repo });
+    const { stdout: head } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo });
+    const checkout = await prepareCandidate(
+      repo,
+      {
+        headSha: head.trim(),
+        pullRequestNumber: null,
+        pullRequestUrl: null,
+        branch: "main",
+        base: "main",
+      },
+      null,
+    );
+    expect(checkout.mergeBase).toBe(head.trim());
+  });
+
   it("reads a repository on this machine, with or without a served repository named", async () => {
     const upstream = await makeRepo();
     const repo = await makeRepo();
@@ -661,6 +756,31 @@ describe("candidate commit", () => {
       ),
     ).toBe("it has 2 file(s)");
     expect(await hasUnpublishedChanges(workspace.path, base, workspace.branch)).toBe(true);
+  });
+
+  it("keeps a worktree whose index listing cannot be read", async () => {
+    // A hidden file shows in `git ls-files -v` only; when that listing fails (an index
+    // too large for the read, a damaged index), a clean status proves nothing.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-61616161", "github:9");
+    expect(await leftovers(workspace.path, workspace.baseSha, workspace.branch)).toBeNull();
+    const { stdout: gitDir } = await execFileAsync("git", ["rev-parse", "--git-dir"], {
+      cwd: workspace.path,
+    });
+    const index = join(gitDir.trim(), "index");
+    const original = await readFile(index);
+    await writeFile(index, Buffer.from("not an index"));
+    try {
+      expect(await leftovers(workspace.path, workspace.baseSha, workspace.branch)).toBe(
+        "it has files git could not list, files git's index listing did not show",
+      );
+      expect(await unpublishedReason(workspace.path, workspace.baseSha, workspace.branch)).toBe(
+        "it has files git could not list, files git's index listing did not show",
+      );
+    } finally {
+      await writeFile(index, original);
+    }
+    expect(await leftovers(workspace.path, workspace.baseSha, workspace.branch)).toBeNull();
   });
 
   it("keeps a worktree whose file git was told not to look at", async () => {
@@ -899,14 +1019,49 @@ describe("recovery refs", () => {
     expect(await preserveHistory(repo, clean.path, "run-71717171", clean.baseSha)).toEqual([]);
   });
 
+  it("gives a commit only the assigned branch's history remembers a ref, before the branch goes", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-73737373", "github:9");
+    // A draft commit made without a checkout (commit-tree), the branch pointed at it
+    // and back: the checkout's history never saw it, the branch's reflog did.
+    const { stdout: tree } = await execFileAsync(
+      "git",
+      ["rev-parse", `${workspace.baseSha}^{tree}`],
+      {
+        cwd: repo,
+      },
+    );
+    const { stdout: draft } = await execFileAsync(
+      "git",
+      ["commit-tree", tree.trim(), "-m", "draft"],
+      { cwd: repo },
+    );
+    const ref = `refs/heads/${workspace.branch}`;
+    await execFileAsync("git", ["update-ref", ref, draft.trim()], { cwd: repo });
+    await execFileAsync("git", ["update-ref", ref, workspace.baseSha], { cwd: repo });
+    expect(await unpublishedReason(workspace.path, workspace.baseSha, workspace.branch)).toBeNull();
+    const refs = await preserveHistory(
+      repo,
+      workspace.path,
+      "run-73737373",
+      workspace.baseSha,
+      workspace.branch,
+    );
+    expect(refs).toEqual([`${RECOVERY_REF_PREFIX}run-73737373/1`]);
+    await removeWorkspace(workspace.path, repo, workspace.branch);
+    const { stdout } = await execFileAsync("git", ["rev-parse", refs[0] ?? ""], { cwd: repo });
+    expect(stdout.trim()).toBe(draft.trim());
+  });
+
   it("counts build output as regenerable only when a .gitignore of the repository ignores it", async () => {
     const repo = await makeRepo();
     const workspace = await createRunWorkspace(repo, "run-72727272", "github:9");
     await mkdir(join(workspace.path, "dist"), { recursive: true });
     await writeFile(join(workspace.path, "dist", "decision.md"), "why\n");
     // The runner's user ignores build output everywhere: git says `!!`, and the file
-    // is the agent's work all the same.
-    const excludes = join(dirname(workspace.path), "user-ignore");
+    // is the agent's work all the same, whatever the user's file is called (here it is
+    // called `.gitignore` too: its name does not make it a rule of the repository).
+    const excludes = join(dirname(workspace.path), ".gitignore");
     await writeFile(excludes, "dist/\n");
     const saved = {
       count: process.env.GIT_CONFIG_COUNT,

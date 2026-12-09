@@ -65,6 +65,26 @@ describe("the runner child of npm run dev", () => {
     expect(env).toEqual({ MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret" });
   });
 
+  it("gives neither role the GitHub App signing key", () => {
+    // The key signs on the control plane; a runner process started from a shell that
+    // holds it (App-configured source mode) must not inherit it.
+    for (const role of ["implementer", "reviewer"] as const) {
+      const env = runnerChildEnv({
+        PATH: "/bin",
+        MDT_RUNNER_SETUP_TOKEN: "operator-secret",
+        MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+        MDT_REVIEWER_SETUP_TOKEN: "reviewer-secret",
+        MDT_RUNNER_ROLE: role,
+        GITHUB_APP_ID: "123",
+        GITHUB_APP_PRIVATE_KEY: "-----BEGIN RSA PRIVATE KEY-----not-a-key",
+        GITHUB_APP_INSTALLATION_ID: "456",
+      });
+      expect(env.GITHUB_APP_PRIVATE_KEY).toBeUndefined();
+      expect(JSON.stringify(env)).not.toContain("not-a-key");
+      expect(env.GITHUB_APP_ID).toBe("123");
+    }
+  });
+
   it("refuses to start without the implementer's secret, whatever else is set", () => {
     expect(() => runnerChildEnv({ MDT_RUNNER_SETUP_TOKEN: "operator-secret" })).toThrow(
       "never with the operator's",

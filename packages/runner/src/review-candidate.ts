@@ -42,24 +42,25 @@ async function git(repoRoot: string, args: string[], token: string | null): Prom
 async function readableOrigin(repoRoot: string, token: string | null): Promise<string> {
   // The configured address, not the one `remote get-url` reports after the
   // checkout's own URL rewrites: the review judges the address it will fetch from.
-  const origin = (
+  const address = (
     await git(repoRoot, ["config", "--get", "remote.origin.url"], token).catch(() => "")
-  )
-    .trim()
-    .replace(/\/+$/, "")
-    .replace(/\.git$/, "");
+  ).trim();
+  const origin = address.replace(/\/+$/, "").replace(/\.git$/, "");
   const host = process.env.GITHUB_HOST ?? "github.com";
   const owner = process.env.GITHUB_OWNER?.trim();
   const repo = process.env.GITHUB_REPO?.trim();
   const served = owner && repo ? `https://${host}/${owner}/${repo}` : null;
-  const localPath = origin.replace(/^file:\/\//, "");
-  const local =
-    origin.length > 0 &&
-    (/^file:\/\//.test(origin) || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(origin)) &&
-    !/^[^/\\@]+@[^/\\]+:/.test(origin) &&
-    existsSync(localPath);
+  const looksLocal = (value: string) =>
+    value.length > 0 &&
+    (/^file:\/\//.test(value) || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) &&
+    !/^[^/\\@]+@[^/\\]+:/.test(value);
+  const exists = (value: string) => existsSync(value.replace(/^file:\/\//, ""));
+  // A local repository counts as such by its address as configured: a directory whose
+  // name ends in `.git` is a repository, not a suffix to strip, and it is fetched
+  // from as configured.
+  const local = looksLocal(address) && exists(address);
   if (served && origin === served) return origin;
-  if (local) return origin;
+  if (local) return address;
   throw new CandidateUnavailableError(
     `origin is ${origin || "not set"}; the review reads the served repository over HTTPS (${
       served ?? "GITHUB_OWNER and GITHUB_REPO are not set on this runner"
@@ -248,6 +249,12 @@ export async function reviewCandidate(options: {
       },
       (event: RunEvent) => options.events.push({ eventType: event.type, payload: event }),
     );
+    if (result.error) {
+      options.events.push({
+        eventType: "error",
+        payload: { message: result.error, reason: "agent_process_not_started" },
+      });
+    }
     // A verdict is read from the final result of a session that ended well. Text from
     // an interrupted or failed session, or from intermediate messages, is not a verdict.
     const finalText = result.status === "succeeded" ? reviewerText(result.events) : null;

@@ -254,7 +254,7 @@ export async function sweepStaleWorkspaces(
     // Commits only its history remembers get a ref in the repository first; when the
     // history cannot be read, the worktree stays.
     try {
-      await preserveHistory(repoRoot, path, owner.runId ?? `sweep-${now}`, base);
+      await preserveHistory(repoRoot, path, owner.runId ?? `sweep-${now}`, base, owner.branch);
     } catch (error) {
       onKeep?.(path, error instanceof Error ? error.message : String(error));
       continue;

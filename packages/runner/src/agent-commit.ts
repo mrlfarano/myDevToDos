@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { isAbsolute, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -84,9 +85,11 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
 }
 
 /**
- * Whether a `.gitignore` committed in the repository is what ignores a path (the
- * source `git check-ignore -v` names is a relative `.gitignore`), rather than the
- * user's or the system's exclude file (an absolute path). Anything else: no.
+ * Whether a `.gitignore` inside the worktree is what ignores a path: the source
+ * `git check-ignore -v` names must resolve to a `.gitignore` of the checkout, never a
+ * file outside it (the user's or the system's exclude file, whatever its name: a
+ * user-wide file called `.gitignore` hides nothing the runner may delete). Anything
+ * else, and any doubt: no.
  */
 async function ignoredByRepositoryRule(worktreePath: string, path: string): Promise<boolean> {
   try {
@@ -94,7 +97,10 @@ async function ignoredByRepositoryRule(worktreePath: string, path: string): Prom
       cwd: worktreePath,
     });
     const source = stdout.split("\t")[0].split(":")[0];
-    return /(^|\/)\.gitignore$/.test(source);
+    if (!source) return false;
+    const root = `${resolve(worktreePath)}${sep}`;
+    const full = isAbsolute(source) ? source : resolve(worktreePath, source);
+    return full.startsWith(root) && /(^|\/)\.gitignore$/.test(full);
   } catch {
     return false;
   }
@@ -113,6 +119,7 @@ export const RECOVERY_REF_PREFIX = "refs/mdt-recovery/";
 async function historyBeyond(
   worktreePath: string,
   tipSha: string,
+  branch?: string | null,
 ): Promise<{ commits: string[]; uncertain: boolean }> {
   let log: string;
   try {
@@ -124,6 +131,31 @@ async function historyBeyond(
   }
   const commits = [...new Set(log.split("\n").filter(Boolean))];
   if (commits.length === 0) return { commits: [], uncertain: true };
+  if (branch) {
+    // The assigned branch goes with the worktree too, and its own reflog may name
+    // commits the checkout never showed (a branch moved with `update-ref` or `commit-tree`).
+    const exists = await execFileAsync(
+      "git",
+      [...NO_HOOKS, "rev-parse", "--verify", "-q", `refs/heads/${branch}`],
+      { cwd: worktreePath },
+    )
+      .then(() => true)
+      .catch(() => false);
+    if (exists) {
+      try {
+        const { stdout: branchLog } = await execFileAsync(
+          "git",
+          ["reflog", "show", "--format=%H", `refs/heads/${branch}`],
+          { cwd: worktreePath },
+        );
+        for (const line of branchLog.split("\n").filter(Boolean)) {
+          if (!commits.includes(line)) commits.push(line);
+        }
+      } catch {
+        return { commits: [], uncertain: true };
+      }
+    }
+  }
   const beyond: string[] = [];
   for (const commit of commits) {
     if (commit === tipSha) continue;
@@ -150,8 +182,9 @@ export async function preserveHistory(
   worktreePath: string,
   runId: string,
   tipSha: string,
+  branch?: string | null,
 ): Promise<string[]> {
-  const history = await historyBeyond(worktreePath, tipSha);
+  const history = await historyBeyond(worktreePath, tipSha, branch);
   if (history.uncertain) throw new Error(`the history of ${worktreePath} cannot be read`);
   const safe = runId.replace(/[^A-Za-z0-9._-]+/g, "-");
   const refs: string[] = [];
@@ -167,19 +200,33 @@ export async function preserveHistory(
  * Commits on no branch: commits at `HEAD` (or anywhere the checkout moved) that the
  * assigned branch does not contain, and would be lost with the worktree.
  */
-export async function commitsOutsideTheTree(worktreePath: string, branch: string): Promise<number> {
+export async function commitsOutsideTheTree(
+  worktreePath: string,
+  branch: string,
+): Promise<number | null> {
   const branchRef = `refs/heads/${branch}`;
-  const onBranch = await execFileAsync(
+  const exists = await execFileAsync(
     "git",
-    [...NO_HOOKS, "rev-list", "--count", `${branchRef}..HEAD`],
-    { cwd: worktreePath, maxBuffer: 16 * 1024 * 1024 },
-  ).catch(() => null);
-  if (!onBranch) {
+    [...NO_HOOKS, "rev-parse", "--verify", "-q", branchRef],
+    { cwd: worktreePath },
+  )
+    .then(() => true)
+    .catch(() => false);
+  if (!exists) {
     // No such branch: everything at HEAD beyond the base is on no branch, but the base
     // is the caller's to judge; here nothing is known to be outside the tree.
     return 0;
   }
-  return Number(onBranch.stdout.trim()) || 0;
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      [...NO_HOOKS, "rev-list", "--count", `${branchRef}..HEAD`],
+      { cwd: worktreePath, maxBuffer: 512 * 1024 * 1024 },
+    );
+    return Number(stdout.trim()) || 0;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -187,9 +234,11 @@ export async function commitsOutsideTheTree(worktreePath: string, branch: string
  * edits never appear in `git status`, so a clean status proves nothing about them.
  */
 async function hiddenEntries(worktreePath: string): Promise<number> {
+  // Large enough for an index of hundreds of thousands of paths; a listing that does
+  // not fit is a read failure, and the caller keeps the tree.
   const { stdout } = await execFileAsync("git", [...NO_HOOKS, "ls-files", "-v"], {
     cwd: worktreePath,
-    maxBuffer: 16 * 1024 * 1024,
+    maxBuffer: 512 * 1024 * 1024,
   });
   let count = 0;
   for (const line of stdout.split("\n")) {
@@ -226,7 +275,8 @@ export async function unpublishedReason(
   if (branch && (await ahead(`${baseSha}..refs/heads/${branch}`)) > 0) {
     return "it has commits beyond its starting point";
   }
-  return leftovers(worktreePath, baseSha, branch);
+  // A worktree whose state cannot be read holds work as far as cleanup is concerned.
+  return leftovers(worktreePath, baseSha, branch).catch(() => "its state cannot be read");
 }
 
 /**
@@ -241,23 +291,46 @@ export async function leftovers(
   tipSha: string,
   branch?: string | null,
 ): Promise<string | null> {
-  const files = await filesOutsideTheTree(worktreePath);
-  const hidden = await hiddenEntries(worktreePath).catch(() => 0);
-  const beyond = async (range: string): Promise<number> =>
-    Number(
-      (
-        await execFileAsync("git", [...NO_HOOKS, "rev-list", "--count", range], {
-          cwd: worktreePath,
-        }).catch(() => ({ stdout: "0" }))
-      ).stdout.trim(),
-    ) || 0;
-  const onBranch = branch ? await beyond(`${tipSha}..refs/heads/${branch}`) : 0;
-  const loose = branch ? await commitsOutsideTheTree(worktreePath, branch).catch(() => 0) : 0;
+  const files = await filesOutsideTheTree(worktreePath).catch(() => null);
   const parts: string[] = [];
-  if (files.length > 0) parts.push(`${files.length} file(s)`);
-  if (hidden > 0) parts.push(`${hidden} file(s) git was told not to look at`);
-  if (onBranch > 0) parts.push(`${onBranch} commit(s) on the assigned branch beyond it`);
-  if (loose > 0) parts.push(`${loose} commit(s) on no branch`);
+  if (files === null) parts.push("files git could not list");
+  else if (files.length > 0) parts.push(`${files.length} file(s)`);
+  // A listing that cannot be read proves nothing: the tree is kept as if it held such
+  // files (a failed inspection is never a clean one).
+  const hidden = await hiddenEntries(worktreePath).catch(() => null);
+  if (hidden === null) parts.push("files git's index listing did not show");
+  else if (hidden > 0) parts.push(`${hidden} file(s) git was told not to look at`);
+  const beyond = async (range: string): Promise<{ count: number; read: boolean }> => {
+    try {
+      const { stdout } = await execFileAsync("git", [...NO_HOOKS, "rev-list", "--count", range], {
+        cwd: worktreePath,
+      });
+      return { count: Number(stdout.trim()) || 0, read: true };
+    } catch {
+      return { count: 0, read: false };
+    }
+  };
+  if (branch) {
+    const onBranch = await beyond(`${tipSha}..refs/heads/${branch}`);
+    if (!onBranch.read) {
+      // The branch may not exist any more; or it may and the count failed. Either way,
+      // the worktree's own state says nothing about it: keep the tree when the branch
+      // exists, since its commits beyond the tip would go with it.
+      const exists = await execFileAsync(
+        "git",
+        [...NO_HOOKS, "rev-parse", "--verify", "-q", `refs/heads/${branch}`],
+        { cwd: worktreePath },
+      )
+        .then(() => true)
+        .catch(() => false);
+      if (exists) parts.push("commits on the assigned branch that could not be counted");
+    } else if (onBranch.count > 0) {
+      parts.push(`${onBranch.count} commit(s) on the assigned branch beyond it`);
+    }
+    const loose = await commitsOutsideTheTree(worktreePath, branch);
+    if (loose === null) parts.push("commits on no branch that could not be counted");
+    else if (loose > 0) parts.push(`${loose} commit(s) on no branch`);
+  }
   return parts.length > 0 ? `it has ${parts.join(", ")}` : null;
 }
 
