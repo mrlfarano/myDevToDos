@@ -99,6 +99,36 @@ export function recordCiStatus(
     .run(workItemId, headSha, status, new Date().toISOString());
 }
 
+export type ReviewerVerdict = {
+  verdict: "pass" | "fail";
+  details: string | null;
+  submittedBy: string;
+  createdAt: string;
+};
+
+/** The reviewer verdict bound to one commit of a work item, newest wins per commit and role. */
+export function getReviewerVerdict(
+  storage: Storage,
+  workItemId: string,
+  headSha: string,
+): ReviewerVerdict | null {
+  const row = storage.db
+    .prepare(
+      `SELECT verdict, details, submitted_by, created_at FROM verdicts
+       WHERE work_item_id = ? AND commit_sha = ? AND role = 'reviewer'`,
+    )
+    .get(workItemId, headSha) as
+    | { verdict: string; details: string | null; submitted_by: string; created_at: string }
+    | undefined;
+  if (!row || (row.verdict !== "pass" && row.verdict !== "fail")) return null;
+  return {
+    verdict: row.verdict,
+    details: row.details,
+    submittedBy: row.submitted_by,
+    createdAt: row.created_at,
+  };
+}
+
 export function gateCheckName(): string {
   return GATE_CHECK_NAME;
 }

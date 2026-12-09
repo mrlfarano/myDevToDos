@@ -38,8 +38,8 @@ Checked on Dec 9, 2026:
 
 [`scripts/github-app-manifest.json`](../scripts/github-app-manifest.json) is the starter manifest. [`scripts/setup-github-app.sh`](../scripts/setup-github-app.sh) puts your control plane URL into it and writes an HTML page that posts the manifest to GitHub.
 
-1. Run `./scripts/setup-github-app.sh` (Hammer: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net`), open the printed file in a browser signed in to the owning account and choose **Create GitHub App**. GitHub redirects to `{MDT_PUBLIC_URL}/github/app/callback?code=…&state=…`. Start Funnel on Hammer with [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) first.
-2. Convert within one hour: `./scripts/convert-github-app-manifest.sh <code>` writes `github-app.env` (mode 0600, not committed). With `MDT_GITHUB_APP_AUTO_CONVERT=1` and `MDT_REPO_ROOT` set, the callback runs it.
+1. Run `./scripts/setup-github-app.sh` (Hammer: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL_PLANE_URL=http://127.0.0.1:9080`; `MDT_RUNNER_SETUP_TOKEN` from the `.env` is needed for the state step), open the printed file in a browser signed in to the owning account and choose **Create GitHub App**. GitHub redirects to `{MDT_PUBLIC_URL}/github/app/callback?code=…&state=…`. Start Funnel on Hammer with [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) first. The script records the page's `state` on the control plane (`POST /api/v1/github/app-setup/state`, operator token, one use, one hour) and says so; without `MDT_CONTROL_PLANE_URL` it warns that the callback will refuse the redirect.
+2. Convert within one hour: `./scripts/convert-github-app-manifest.sh <code>` writes `github-app.env` (mode 0600, not committed). With `MDT_GITHUB_APP_AUTO_CONVERT=1` and `MDT_REPO_ROOT` set, the callback runs it, but only when the returned `state` matches the recorded one.
 3. Install the app on the dogfood repository and set `GITHUB_APP_INSTALLATION_ID` in that file.
 4. Merge onto the control plane: `./scripts/hammer/merge-env-file.sh ./github-app.env` (Hammer) or `./scripts/apply-github-app-env-coolify.sh ./github-app.env` plus Coolify `manage_env`, then restart or redeploy.
 5. Verify: `EXPECT_INSTALLATION_TOKEN=200 npm run verify:ph1:live` (or Hammer `installation-token-smoke.sh`).
@@ -51,7 +51,7 @@ What GitHub required on Dec 9, 2026:
 - The page written by the script reached the Create GitHub App form with the name filled in; the step stopped only because the name `myDevToDos` was already registered.
 - Documented keys: `redirect_url` (after registration), `callback_urls` array and `setup_url` (after installation). After the install GitHub redirects to `setup_url` with `installation_id`; the callback route answers 400 for that request today, so copy the ID from the page URL.
 
-Not done yet: the callback does not check `state`. Treat the manifest flow as a convenience for a private App on your own machine until it does.
+The callback checks `state` since Dec 9, 2026 (`docs/threat-model.md`, T16): a missing, unknown, expired or replayed state is answered with 400 and no conversion runs. Without auto-convert the callback only prints the code and the command.
 
 If the manifest expires, run the script again.
 

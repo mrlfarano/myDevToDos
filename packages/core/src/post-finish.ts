@@ -1,29 +1,17 @@
 import type { Storage } from "@mydevtodos/storage";
-import { canLeaveVerify, recordCiStatus } from "./gates.js";
-import { getPullRequest, refreshCiCacheFromChecks } from "./github.js";
+import { canLeaveVerify, getReviewerVerdict, recordCiStatus } from "./gates.js";
+import {
+  evaluateCiChecks,
+  getCiChecksForHead,
+  getPullRequest,
+  refreshCiCacheFromChecks,
+} from "./github.js";
 import {
   createInstallationAccessToken,
   listCommitCheckRuns,
   readGitHubAppConfigFromEnv,
 } from "./github-app.js";
 import { publishGateCheck } from "./github-check.js";
-import type { RunnerRow } from "./runners.js";
-import { submitVerdict } from "./verdicts.js";
-
-function verdictFromEvents(
-  events: { eventType: string; payload: unknown }[],
-): "pass" | "fail" | null {
-  const texts: string[] = [];
-  for (const event of events) {
-    if (event.eventType !== "message" && event.eventType !== "result") continue;
-    const payload = event.payload as { text?: string };
-    if (typeof payload.text === "string") texts.push(payload.text);
-  }
-  const joined = texts.join("\n").toUpperCase();
-  if (/\bPASS\b/.test(joined) && !/\bFAIL\b/.test(joined)) return "pass";
-  if (/\bFAIL\b/.test(joined)) return "fail";
-  return null;
-}
 
 async function githubToken(): Promise<string | null> {
   const app = readGitHubAppConfigFromEnv();
@@ -35,6 +23,24 @@ async function githubToken(): Promise<string | null> {
   return pat && pat.length > 0 ? pat : null;
 }
 
+/**
+ * What the `mydevtodos/gates` check says about the current head: success when the gate
+ * would open, failure when evidence on this head already failed, pending while it is missing.
+ */
+export function gateConclusion(
+  storage: Storage,
+  workItemId: string,
+): "success" | "failure" | "pending" {
+  if (canLeaveVerify(storage, workItemId).allowed) return "success";
+  const pr = getPullRequest(storage, workItemId);
+  if (!pr?.headSha) return "pending";
+  if (getReviewerVerdict(storage, workItemId, pr.headSha)?.verdict === "fail") return "failure";
+  if (evaluateCiChecks(getCiChecksForHead(storage, workItemId, pr.headSha)) === "failure") {
+    return "failure";
+  }
+  return "pending";
+}
+
 export async function syncCiForWorkItem(storage: Storage, workItemId: string): Promise<void> {
   const owner = process.env.GITHUB_OWNER;
   const repo = process.env.GITHUB_REPO;
@@ -44,27 +50,12 @@ export async function syncCiForWorkItem(storage: Storage, workItemId: string): P
   if (!token) return;
   const checks = await listCommitCheckRuns({ owner, repo, ref: pr.headSha, token });
   refreshCiCacheFromChecks(storage, workItemId, pr.headSha, checks);
-  const gate = canLeaveVerify(storage, workItemId);
   await publishGateCheck({
     owner,
     repo,
     headSha: pr.headSha,
-    conclusion: gate.allowed ? "success" : "pending",
+    conclusion: gateConclusion(storage, workItemId),
   }).catch(() => undefined);
-}
-
-export async function tryAutoReviewerVerdict(
-  storage: Storage,
-  runner: RunnerRow,
-  workItemId: string,
-  events: { eventType: string; payload: unknown }[] | undefined,
-): Promise<void> {
-  if (runner.runnerRole !== "reviewer" || !events) return;
-  const verdict = verdictFromEvents(events);
-  if (!verdict) return;
-  const pr = getPullRequest(storage, workItemId);
-  if (!pr?.headSha) return;
-  submitVerdict(storage, runner, workItemId, pr.headSha, verdict);
 }
 
 export async function publishGateIfReviewEntered(

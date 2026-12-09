@@ -72,6 +72,44 @@ describe("verify gate", () => {
     storage.db.close();
   });
 
+  it("counts a failed check as failure even when another required check passed", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:3";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '3', 't', 'b', 'x', 'verify', 'x', 0, datetime('now'))`,
+      )
+      .run(id);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 2, 'https://example/pr/2', 'def', 'branch', datetime('now'))`,
+      )
+      .run(id);
+    const producer = { slug: "github-actions" };
+    // One failed job fails the check: an earlier version answered "pending" here.
+    expect(
+      evaluateCiChecks([
+        { name: "verify (22)", conclusion: "success", app: producer },
+        { name: "verify (24)", conclusion: "failure", app: producer },
+      ]),
+    ).toBe("failure");
+    expect(
+      evaluateCiChecks([
+        { name: "verify (22)", conclusion: "success", app: producer },
+        { name: "verify (24)", conclusion: "timed_out", app: producer },
+      ]),
+    ).toBe("failure");
+    expect(
+      evaluateCiChecks([
+        { name: "verify (22)", conclusion: "success", app: producer },
+        { name: "verify (24)", conclusion: null, app: producer },
+      ]),
+    ).toBe("pending");
+    storage.db.close();
+  });
+
   it("blocks label move to review via ingest when evidence missing", () => {
     const storage = openStorage(":memory:");
     const base: IssueSnapshot = {

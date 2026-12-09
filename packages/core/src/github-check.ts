@@ -1,6 +1,12 @@
 import { gateCheckName } from "./gates.js";
 import { createInstallationAccessToken, readGitHubAppConfigFromEnv } from "./github-app.js";
 
+const GATE_SUMMARIES = {
+  success: "CI success and independent reviewer verdict recorded.",
+  pending: "Waiting for CI success and reviewer verdict.",
+  failure: "A required CI check failed on this commit.",
+} as const;
+
 export async function publishGateCheck(params: {
   owner: string;
   repo: string;
@@ -29,10 +35,7 @@ export async function publishGateCheck(params: {
         conclusion: params.conclusion === "pending" ? undefined : params.conclusion,
         output: {
           title: "myDevToDos verify gate",
-          summary:
-            params.conclusion === "success"
-              ? "CI success and independent reviewer verdict recorded."
-              : "Waiting for CI success and reviewer verdict.",
+          summary: GATE_SUMMARIES[params.conclusion],
         },
       }),
     },

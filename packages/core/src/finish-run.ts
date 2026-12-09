@@ -29,6 +29,7 @@ export function finishRun(
       url: payload.pullRequest.url,
       headSha: payload.pullRequest.headSha,
       branch: payload.pullRequest.branch,
+      base: payload.pullRequest.base ?? null,
     });
     appendEvent(storage, workItemId, "pull_request.linked", {
       url: payload.pullRequest.url,

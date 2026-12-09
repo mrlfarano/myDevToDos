@@ -1,9 +1,9 @@
 import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
-import { redactSecrets } from "@mydevtodos/core";
+import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
 import { pushBranchAndOpenDraftPr } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
 import { writePreparedClaudeConfig } from "./prepared-settings.js";
-import { REVIEWER_DISALLOWED_TOOLS } from "./reviewer-profile.js";
+import { reviewCandidate } from "./review-candidate.js";
 import { createRunWorkspace, removeWorkspace } from "./workspace.js";
 
 async function fetchInstallationToken(runnerToken: string): Promise<string | null> {
@@ -23,6 +23,51 @@ async function fetchInstallationToken(runnerToken: string): Promise<string | nul
   }
 }
 
+/**
+ * What an agent process may see of the runner's environment (T1.11). The runner process
+ * holds the GitHub App private key and the setup tokens; an agent with shell access on
+ * the same host must not read them out of its own environment. Model credentials and
+ * the settings Claude Code needs stay; everything else is dropped.
+ */
+const AGENT_ENV_ALLOWLIST = [
+  /^PATH$/,
+  /^HOME$/,
+  /^USER$/,
+  /^LOGNAME$/,
+  /^SHELL$/,
+  /^(LANG|LC_.*)$/,
+  /^TERM$/,
+  /^COLORTERM$/,
+  /^(TMPDIR|TEMP|TMP)$/,
+  /^XDG_.*$/,
+  /^(NO_COLOR|CI)$/,
+  /^ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL)$/,
+  /^CLAUDE_CODE_.*$/,
+  /^CLAUDE_CONFIG_DIR$/,
+  /^HTTPS?_PROXY$/i,
+  /^NO_PROXY$/i,
+  /^SSH_AUTH_SOCK$/,
+  /^GIT_/,
+];
+
+export function buildAgentEnv(
+  base: NodeJS.ProcessEnv,
+  extra: Record<string, string> = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value !== undefined && AGENT_ENV_ALLOWLIST.some((pattern) => pattern.test(key))) {
+      env[key] = value;
+    }
+  }
+  return { ...env, ...extra };
+}
+
+function maxTurnsFromEnv(name: string, fallback: number): number {
+  const parsed = Number(process.env[name]);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export type ExecuteResult = {
   status: "succeeded" | "failed";
   sessionId: string | null;
@@ -31,53 +76,54 @@ export type ExecuteResult = {
   branch: string | null;
   workspacePath: string | null;
   events: { eventType: string; payload: unknown }[];
-  pullRequest?: { url: string; number: number; headSha: string; branch: string };
+  pullRequest?: { url: string; number: number; headSha: string; branch: string; base: string };
+  verdict?: { verdict: "pass" | "fail"; commitSha: string; details: string };
 };
 
 export async function executeRun(
-  assignment: {
-    runId: string;
-    workItemId: string;
-    stageKey: string;
-    role: string | null;
-    hostId: string;
-    title: string;
-    body: string;
-  },
+  assignment: RunAssignment,
   runnerToken: string,
 ): Promise<ExecuteResult> {
   const repoRoot = process.env.MDT_REPO_ROOT ?? process.cwd();
   const owner = process.env.GITHUB_OWNER;
   const repo = process.env.GITHUB_REPO;
-  const isReviewer = assignment.role === "reviewer";
   const events: { eventType: string; payload: unknown }[] = [];
 
-  if (isReviewer) {
-    const result = await runClaudeHeadless(
-      {
-        cwd: repoRoot,
-        prompt: `Review the acceptance criteria for issue #${assignment.hostId}. Reply with PASS or FAIL only.\n\n${assignment.body}`,
-        instructions: "You are an independent reviewer with read-only intent. Do not modify files.",
-        maxTurns: 4,
-        disallowedTools: [...REVIEWER_DISALLOWED_TOOLS],
-        env: {
-          ...(process.env.CLAUDE_CONFIG_DIR
-            ? { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR }
-            : {}),
-        },
-      },
-      (event: RunEvent) => {
-        events.push({ eventType: event.type, payload: event });
-      },
-    );
+  if (assignment.role === "reviewer") {
+    const candidate = assignment.candidate;
+    if (!candidate?.headSha) {
+      events.push({
+        eventType: "error",
+        payload: { message: "Reviewer run handed out without a candidate commit." },
+      });
+      return {
+        status: "failed",
+        sessionId: null,
+        totalCostUsd: null,
+        headSha: null,
+        branch: null,
+        workspacePath: null,
+        events,
+      };
+    }
+    const token = await fetchInstallationToken(runnerToken);
+    const result = await reviewCandidate({
+      repoRoot,
+      assignment,
+      candidate,
+      installationToken: token,
+      maxTurns: maxTurnsFromEnv("MDT_REVIEWER_MAX_TURNS", 16),
+      events,
+    });
     return {
       status: result.status,
       sessionId: result.sessionId,
-      totalCostUsd: result.chargedCostUsd,
-      headSha: null,
-      branch: null,
+      totalCostUsd: result.totalCostUsd,
+      headSha: candidate.headSha,
+      branch: candidate.branch,
       workspacePath: null,
       events,
+      verdict: result.verdict,
     };
   }
 
@@ -94,8 +140,8 @@ export async function executeRun(
         prompt: `Work item: ${assignment.title}\n\n${assignment.body}\n\nMake a minimal change and stop.`,
         instructions: "Implementer agent for myDevToDos.",
         settingsPath,
-        maxTurns: 6,
-        env: { CLAUDE_CONFIG_DIR: claudeConfigDir },
+        maxTurns: maxTurnsFromEnv("MDT_IMPLEMENTER_MAX_TURNS", 8),
+        env: buildAgentEnv(process.env, { CLAUDE_CONFIG_DIR: claudeConfigDir }),
       },
       (event: RunEvent) => {
         const payload =
@@ -127,11 +173,14 @@ export async function executeRun(
           number: pr.number,
           headSha: pr.headSha,
           branch: workspace.branch,
+          base: pr.base,
         };
       } catch (error) {
         events.push({
           eventType: "error",
-          payload: { message: error instanceof Error ? error.message : String(error) },
+          payload: {
+            message: redactSecrets(error instanceof Error ? error.message : String(error)),
+          },
         });
       }
     }

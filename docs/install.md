@@ -34,21 +34,22 @@ In another terminal:
 node packages/cli/dist/cli.js health
 ```
 
-Simulate a GitHub issue entering **Build** (requires `agent:delegate` first):
+Simulate a GitHub issue entering **Build**. Operator routes need the control plane's `MDT_RUNNER_SETUP_TOKEN`; without one configured they answer 503 and nothing can create a run:
 
 ```bash
+TOKEN=dev-setup-token   # the control plane's MDT_RUNNER_SETUP_TOKEN
 curl -sS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
-  -H 'content-type: application/json' \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"host":"github","hostId":"1","title":"Demo","body":"Do the thing","labels":["agent:delegate"]}'
 curl -sS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
-  -H 'content-type: application/json' \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"host":"github","hostId":"1","title":"Demo","body":"Do the thing","labels":["agent:delegate","stage:build"]}'
-curl -sS http://127.0.0.1:8080/api/v1/runs | jq .
+curl -sS http://127.0.0.1:8080/api/v1/runs | jq .   # read-only routes stay public
 ```
 
-With `MDT_RUNNER_SETUP_TOKEN` matching on control plane and runner, the local runner claims queued runs. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter, git worktrees, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR via `gh`.
+With `MDT_RUNNER_SETUP_TOKEN` matching on control plane and runner, the local runner claims queued runs. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter in a git worktree with prepared configuration and a filtered environment, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR with the App installation token or `gh`.
 
-Register a **reviewer** runner with `MDT_RUNNER_ROLE=reviewer` and a separate setup token if you split credentials (T1.16). Configure the GitHub App per [`docs/github-app.md`](github-app.md) for per-run installation tokens and `mydevtodos/gates` checks. Helper: `./scripts/setup-github-app.sh`.
+Register a **reviewer** runner with `MDT_RUNNER_ROLE=reviewer` and `MDT_REVIEWER_SETUP_TOKEN` on both sides (T1.16). Reviewers never receive the implementer's setup token: a reviewer verdict can open the Verify gate, so it must come from a separately registered runner. A reviewer run checks the candidate commit out read-only, receives only the issue criteria and the diff, and ends with one line `VERDICT: PASS` or `VERDICT: FAIL`; a reply without that line leaves the gate closed. Configure the GitHub App per [`docs/github-app.md`](github-app.md) for per-run installation tokens and `mydevtodos/gates` checks. Helper: `./scripts/setup-github-app.sh`.
 
 After `npm run build`, verify the Verify gate locally with `npm run smoke:gate` (T1.15/T1.16 path without GitHub). Bundle: `npm run verify:ph1`. With the API running, `./scripts/ph1-curl-gate-demo.sh` shows a blocked move to Review. For live CI sync, the dogfood workflow job is named **`verify`** (`.github/workflows/ci.yml`); matrix jobs show as `verify (22)` / `verify (24)` on GitHub — the gate normalizes those names when evaluating CI.
 
@@ -64,12 +65,12 @@ Git-clones to `~/dev/work-midnalabs/myDevToDos`, builds with nvm Node 24, create
 
 | URL | Purpose |
 | --- | --- |
-| https://hammer-1.tailf3701e.ts.net | Web UI + API (Funnel) |
+| https://hammer-1.tailf3701e.ts.net | Web UI + API (Funnel; `MDT_PUBLIC_MODE=tailnet` in `scripts/hammer/tailscale-funnel.sh` restricts it to the tailnet) |
 | https://hammer-1.tailf3701e.ts.net/github/app/callback | GitHub App redirect |
 | http://127.0.0.1:9080/health | Control plane (on host) |
 | http://127.0.0.1:9081/health | Runner (on host) |
 
-GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net ./scripts/setup-github-app.sh`. For PH1 live dry run (T1.8), configure `GITHUB_APP_*` or PAT, `MDT_RUNNER_STUB=0`, and Claude auth per [`docs/github-app.md`](github-app.md).
+GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL_PLANE_URL=http://127.0.0.1:9080 ./scripts/setup-github-app.sh` (records the manifest `state` on the control plane so the callback accepts it). For PH1 live dry run (T1.8), configure `GITHUB_APP_*` or PAT, `MDT_RUNNER_STUB=0`, and Claude auth per [`docs/github-app.md`](github-app.md).
 
 ## Environment variables
 
@@ -80,6 +81,13 @@ GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net ./scripts/s
 | `STATIC_ROOT` | control-plane | `packages/web/dist` (relative to cwd) |
 | `MDT_CONTROL_PLANE_URL` | runner, CLI | `http://127.0.0.1:8080` |
 | `RUNNER_PORT` | runner | `8081` |
-| `MDT_HEARTBEAT_MS` | runner | `30000` |
+| `MDT_HEARTBEAT_MS` | runner | `5000` |
+| `MDT_RUNNER_SETUP_TOKEN` | control plane, runner | none; operator routes and implementer registration fail closed without it |
+| `MDT_REVIEWER_SETUP_TOKEN` | control plane, reviewer runner | none; reviewers cannot register without it |
+| `MDT_DEV_OPEN_REGISTRATION` | control plane | unset; `1` allows implementer registration without a token (development only) |
+| `MDT_RUNNER_LEASE_MS` | control plane | `90000`; a run whose runner misses it is marked failed |
+| `MDT_PR_BASE` | runner | `main`; base branch of the draft pull request |
+| `MDT_MAX_BUDGET_USD` | runner, adapters | `2` per agent process |
+| `MDT_IMPLEMENTER_MAX_TURNS` / `MDT_REVIEWER_MAX_TURNS` | runner | `8` / `16` |
 | `MDT_RUNNER_HEALTH_URL` | CLI | `http://127.0.0.1:8081/health` |
 | `MDT_PUBLIC_URL` | GitHub App manifest | `https://hammer-1.tailf3701e.ts.net` (Hammer Funnel) |

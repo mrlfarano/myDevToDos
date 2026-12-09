@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Optional live control-plane smokes (Coolify/Hammer URL). Requires matching MDT_RUNNER_SETUP_TOKEN on server.
+# Optional live control-plane checks (Hammer or Coolify URL). Skips with exit 0 unless
+# MDT_CONTROL_PLANE_URL and both setup tokens are set. EXPECT_INSTALLATION_TOKEN=200
+# additionally requires a configured GitHub App.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BASE="${MDT_CONTROL_PLANE_URL:-}"
 SETUP="${MDT_RUNNER_SETUP_TOKEN:-}"
-if [ -z "$BASE" ] || [ -z "$SETUP" ]; then
-  echo "verify-ph1-live: skip (set MDT_CONTROL_PLANE_URL and MDT_RUNNER_SETUP_TOKEN)" >&2
+REV_SETUP="${MDT_REVIEWER_SETUP_TOKEN:-}"
+if [ -z "$BASE" ] || [ -z "$SETUP" ] || [ -z "$REV_SETUP" ]; then
+  echo "verify-ph1-live: skip (set MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN and MDT_REVIEWER_SETUP_TOKEN)" >&2
   exit 0
 fi
 curl -fsS "${BASE%/}/health" >/dev/null
@@ -18,17 +21,23 @@ curl -fsS -X POST "${BASE%/}/api/v1/runners/register" \
 EXPECT="${EXPECT_INSTALLATION_TOKEN:-503}"
 CODE=$(curl -sS -o /tmp/verify-ph1-inst.json -w '%{http_code}' \
   -X POST "${BASE%/}/api/v1/github/installation-token" \
-  -H "authorization: Bearer $RUN_TOKEN")
-BODY=$(cat /tmp/verify-ph1-inst.json)
+  -H "authorization: Bearer $RUN_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"repo":"mrlfarano/myDevToDos"}')
 if [ "$CODE" != "$EXPECT" ]; then
-  echo "verify-ph1-live: expected installation-token HTTP $EXPECT, got $CODE: $BODY" >&2
+  echo "installation-token: expected $EXPECT got $CODE: $(cat /tmp/verify-ph1-inst.json)" >&2
   exit 1
 fi
-if [ "$EXPECT" = "503" ] && echo "$BODY" | grep -q github_app_not_configured; then
-  echo "verify-ph1-live: ok (gates + installation-token 503 until GITHUB_APP_*)"
-elif [ "$EXPECT" = "200" ] && echo "$BODY" | grep -q '"token"'; then
-  echo "verify-ph1-live: ok (installation token minted)"
+if [ "$EXPECT" = "200" ]; then
+  grep -q '"token"' /tmp/verify-ph1-inst.json || {
+    echo "installation-token: 200 without a token" >&2
+    exit 1
+  }
 else
-  echo "verify-ph1-live: unexpected body for HTTP $EXPECT: $BODY" >&2
-  exit 1
+  grep -q 'github_app_not_configured' /tmp/verify-ph1-inst.json || {
+    echo "installation-token: $CODE for a reason other than github_app_not_configured: $(cat /tmp/verify-ph1-inst.json)" >&2
+    exit 1
+  }
 fi
+rm -f /tmp/verify-ph1-inst.json
+echo "verify-ph1-live: ok (installation token path answered $CODE)"

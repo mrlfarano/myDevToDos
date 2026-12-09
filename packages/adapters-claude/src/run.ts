@@ -2,6 +2,9 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { mapStreamJsonLine, type RunEvent, segmentCharge } from "./events.js";
 
+/** Ceiling per headless process when neither the caller nor the environment sets one. */
+export const DEFAULT_MAX_BUDGET_USD = 2;
+
 export type ClaudeRunOptions = {
   cwd: string;
   prompt: string;
@@ -9,6 +12,8 @@ export type ClaudeRunOptions = {
   settingsPath?: string;
   claudeBin?: string;
   maxTurns?: number;
+  /** Spending cap for one process, in US dollars; passed as `--max-budget-usd`. */
+  maxBudgetUsd?: number;
   env?: NodeJS.ProcessEnv;
   disallowedTools?: string[];
 };
@@ -21,6 +26,17 @@ export type ClaudeRunResult = {
   chargedCostUsd: number;
   status: "succeeded" | "failed";
 };
+
+function positiveNumber(value: string | undefined): number | null {
+  const parsed = Number(value);
+  return value && Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** Option first, then `MDT_MAX_BUDGET_USD`, then the default cap. Never uncapped. */
+export function resolveMaxBudgetUsd(option?: number): number {
+  if (option !== undefined && Number.isFinite(option) && option > 0) return option;
+  return positiveNumber(process.env.MDT_MAX_BUDGET_USD) ?? DEFAULT_MAX_BUDGET_USD;
+}
 
 export function buildClaudeCliArgs(options: ClaudeRunOptions): { bin: string; args: string[] } {
   const bin = options.claudeBin ?? "claude";
@@ -38,6 +54,8 @@ export function buildClaudeCliArgs(options: ClaudeRunOptions): { bin: string; ar
     "stream-json",
     "--max-turns",
     String(options.maxTurns ?? 8),
+    "--max-budget-usd",
+    String(resolveMaxBudgetUsd(options.maxBudgetUsd)),
     ...denied.flatMap((tool) => ["--disallowedTools", tool]),
   ];
   if (options.settingsPath) {
@@ -69,30 +87,19 @@ export async function runClaudeHeadless(
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const mapped = mapStreamJsonLine(trimmed);
-    if (!mapped) continue;
-    if (mapped.type === "cost") {
-      sessionId = mapped.sessionId ?? sessionId;
-      rawTotalCostUsd = mapped.rawTotalUsd;
-      const charge = segmentCharge(mapped.rawTotalUsd, lastRawForCharge);
-      chargedCostUsd += charge;
-      lastRawForCharge = mapped.rawTotalUsd;
-    }
-    if (mapped.type === "result") {
-      status = mapped.status;
-      try {
-        const payload = JSON.parse(trimmed) as { session_id?: string; total_cost_usd?: number };
-        sessionId = payload.session_id ?? sessionId;
-        if (typeof payload.total_cost_usd === "number") {
-          rawTotalCostUsd = payload.total_cost_usd;
-          chargedCostUsd = segmentCharge(payload.total_cost_usd, 0);
-        }
-      } catch {
-        // ignore
+    for (const event of mapStreamJsonLine(trimmed)) {
+      if (event.type === "cost") {
+        sessionId = event.sessionId ?? sessionId;
+        rawTotalCostUsd = event.rawTotalUsd;
+        chargedCostUsd += segmentCharge(event.rawTotalUsd, lastRawForCharge);
+        lastRawForCharge = event.rawTotalUsd;
       }
+      if (event.type === "result") {
+        status = event.status;
+      }
+      events.push(event);
+      onEvent?.(event);
     }
-    events.push(mapped);
-    onEvent?.(mapped);
   }
 
   const exitCode = await new Promise<number | null>((resolve) => {

@@ -127,4 +127,14 @@ ALTER TABLE runners ADD COLUMN runner_role TEXT NOT NULL DEFAULT 'implementer';
   `
 ALTER TABLE gate_ci_cache ADD COLUMN checks_json TEXT;
 `,
+  `
+ALTER TABLE pull_requests ADD COLUMN base TEXT;
+
+CREATE TABLE IF NOT EXISTS github_app_setup_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  state TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+`,
 ];

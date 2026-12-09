@@ -3,6 +3,7 @@ export const REVIEWER_DISALLOWED_TOOLS = [
   "Bash",
   "Write",
   "Edit",
+  "NotebookEdit",
   "WebFetch",
   "WebSearch",
 ] as const;

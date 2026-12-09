@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
-# Demonstrate T1.15 Verify gate over HTTP (control plane must be up; npm run build first).
+# Gate behaviour on a local control plane: an item in Verify cannot enter Review
+# without evidence. Needs the setup token the control plane was started with.
 set -euo pipefail
 BASE="${MDT_CONTROL_PLANE_URL:-http://127.0.0.1:8080}"
-HOST_ID="${1:-9001}"
+SETUP="${MDT_RUNNER_SETUP_TOKEN:-}"
+if [ -z "$SETUP" ]; then
+  echo "usage: MDT_RUNNER_SETUP_TOKEN=<token> [MDT_CONTROL_PLANE_URL=<url>] $0" >&2
+  exit 2
+fi
+ID="${1:-$((9100 + RANDOM % 800))}"
+AUTH="authorization: Bearer ${SETUP}"
+labels() {
+  if [ -n "$1" ]; then printf '["agent:delegate","%s"]' "$1"; else printf '["agent:delegate"]'; fi
+}
+body() { printf '{"host":"github","hostId":"%s","title":"Gate demo","body":"Criteria","labels":%s}' "$ID" "$(labels "$1")"; }
+json() { curl -fsS -H 'content-type: application/json' -H "$AUTH" "$@"; }
 
-json() { curl -sS -H 'content-type: application/json' "$@"; }
-
-echo "=== ingest verify stage #${HOST_ID} ==="
-json -X POST "${BASE}/api/v1/integrations/github/issues" \
-  -d "{\"host\":\"github\",\"hostId\":\"${HOST_ID}\",\"title\":\"Gate demo\",\"body\":\"Acceptance criteria\",\"labels\":[\"agent:delegate\",\"stage:verify\"]}"
-
-echo
-echo "=== try review without evidence (expect gate_blocked) ==="
-json -X POST "${BASE}/api/v1/integrations/github/issues" \
-  -d "{\"host\":\"github\",\"hostId\":\"${HOST_ID}\",\"title\":\"Gate demo\",\"body\":\"Acceptance criteria\",\"labels\":[\"agent:delegate\",\"stage:review\"]}" | jq .
-
-echo
-echo "=== register reviewer + supply evidence (manual DB steps replaced by API) ==="
-echo "Use: POST /api/v1/gates/ci, POST /api/v1/verdicts (see docs/PH1-gate-experiment-checklist.md)"
+json -X POST "${BASE%/}/api/v1/integrations/github/issues" -d "$(body stage:verify)" >/dev/null
+echo "Move to Review without evidence:"
+json -X POST "${BASE%/}/api/v1/integrations/github/issues" -d "$(body stage:review)" \
+  | jq '{action: .result.action, missing: .item.gate.missing}'
+echo "Anonymous ingest is refused:"
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST "${BASE%/}/api/v1/integrations/github/issues" \
+  -H 'content-type: application/json' -d "$(body stage:verify)"

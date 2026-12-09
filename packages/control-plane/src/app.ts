@@ -7,30 +7,35 @@ import {
   canLeaveVerify,
   claimNextRun,
   createInstallationAccessToken,
+  expireLostRuns,
   finishRun,
   getActivePipeline,
   getCiChecksForHead,
   getPullRequest,
+  getReviewerVerdict,
   ingestIssueSnapshot,
+  isValidSetupState,
   listRunEvents,
   listRuns,
   listWorkItems,
   loadPipelineFromFile,
-  publishGateCheck,
   publishGateIfReviewEntered,
   readGitHubAppConfigFromEnv,
   recordCiStatus,
+  recordReviewerVerdict,
   refreshCiCacheFromChecks,
   registerRunner,
+  resolveRunnerLeaseMs,
+  saveGitHubAppSetupState,
   submitVerdict,
   syncCiForWorkItem,
+  tokenMatches,
   touchRunner,
-  tryAutoReviewerVerdict,
   upsertPullRequest,
 } from "@mydevtodos/core";
 import type { HealthStatus } from "@mydevtodos/protocol";
 import { pingStorage, type Storage } from "@mydevtodos/storage";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { registerGitHubAppCallback } from "./github-app-callback.js";
 import { fetchOpenIssues } from "./github-sync.js";
 
@@ -47,6 +52,28 @@ function bearerToken(authorization: string | undefined): string | null {
   return authorization.slice("Bearer ".length).trim() || null;
 }
 
+const SETUP_TOKEN_HINT = "Set MDT_RUNNER_SETUP_TOKEN on the control plane";
+
+/**
+ * Operator endpoints (issue ingest, CI cache, smoke helpers, App setup state) change
+ * gate evidence. They take the runner setup token as the operator credential, and they
+ * refuse to answer when the control plane has none.
+ */
+async function requireOperator(request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+  const setup = process.env.MDT_RUNNER_SETUP_TOKEN;
+  if (!setup) {
+    await reply
+      .status(503)
+      .send({ error: "setup_token_not_configured", message: SETUP_TOKEN_HINT });
+    return false;
+  }
+  if (!tokenMatches(setup, bearerToken(request.headers.authorization))) {
+    await reply.status(401).send({ error: "invalid_setup_token" });
+    return false;
+  }
+  return true;
+}
+
 export function buildApp(options: AppOptions): FastifyInstance {
   const { storage, staticRoot, pipelinePath } = options;
   const app = Fastify({ logger: true });
@@ -55,7 +82,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
     loadPipelineFromFile(storage, pipelinePath);
   }
 
-  registerGitHubAppCallback(app);
+  registerGitHubAppCallback(app, storage);
 
   app.get("/health", async (): Promise<HealthStatus> => {
     const checks: Record<string, "ok" | "fail"> = { database: "ok", pipeline: "ok" };
@@ -72,6 +99,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
     return { status: "ok", service: "control-plane", version: VERSION, checks };
   });
 
+  /** The board is public to anyone who can reach the control plane; it stays read-only. */
   app.get("/api/v1/work-items", async () => {
     const items = listWorkItems(storage).map((item) => {
       const stage = item.stageKey?.toLowerCase();
@@ -82,7 +110,11 @@ export function buildApp(options: AppOptions): FastifyInstance {
         pullRequest?.headSha != null
           ? getCiChecksForHead(storage, item.id, pullRequest.headSha)
           : [];
-      return { ...item, gate, pullRequest, ciChecks };
+      const verdict =
+        pullRequest?.headSha != null
+          ? getReviewerVerdict(storage, item.id, pullRequest.headSha)
+          : null;
+      return { ...item, gate, pullRequest, ciChecks, verdict };
     });
     return { items };
   });
@@ -91,7 +123,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
     events: listRunEvents(storage, request.params.runId),
   }));
 
-  app.post("/api/v1/integrations/github/sync", async (_request, reply) => {
+  app.post("/api/v1/integrations/github/sync", async (request, reply) => {
+    if (!(await requireOperator(request, reply))) return reply;
     const token = process.env.GITHUB_TOKEN;
     const owner = process.env.GITHUB_OWNER;
     const repo = process.env.GITHUB_REPO;
@@ -131,7 +164,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
       body: string;
       labels: string[];
     };
-  }>("/api/v1/integrations/github/issues", async (request) => {
+  }>("/api/v1/integrations/github/issues", async (request, reply) => {
+    if (!(await requireOperator(request, reply))) return reply;
     const pipeline = getActivePipeline(storage);
     const snapshot = {
       ...request.body,
@@ -150,26 +184,51 @@ export function buildApp(options: AppOptions): FastifyInstance {
   app.post<{ Body: { name: string; token: string; runnerRole?: string } }>(
     "/api/v1/runners/register",
     async (request, reply) => {
-      const setup = process.env.MDT_RUNNER_SETUP_TOKEN;
-      const headerToken = bearerToken(request.headers.authorization);
-      if (setup && headerToken !== setup) {
+      const role = request.body.runnerRole ?? "implementer";
+      const provided = bearerToken(request.headers.authorization);
+      // A reviewer verdict can open the Verify gate, so reviewer runners register with a
+      // secret that no implementer runner holds.
+      const expected =
+        role === "reviewer"
+          ? process.env.MDT_REVIEWER_SETUP_TOKEN
+          : process.env.MDT_RUNNER_SETUP_TOKEN;
+      if (!expected) {
+        const openRegistration =
+          role !== "reviewer" && process.env.MDT_DEV_OPEN_REGISTRATION === "1";
+        if (!openRegistration) {
+          return reply.status(503).send({
+            error:
+              role === "reviewer"
+                ? "reviewer_setup_token_not_configured"
+                : "setup_token_not_configured",
+            message:
+              role === "reviewer"
+                ? "Set MDT_REVIEWER_SETUP_TOKEN on the control plane"
+                : SETUP_TOKEN_HINT,
+          });
+        }
+      } else if (!tokenMatches(expected, provided)) {
         return reply.status(401).send({ error: "invalid_setup_token" });
       }
-      const role = request.body.runnerRole ?? "implementer";
       const runner = registerRunner(storage, request.body.name, request.body.token, role);
       return { runnerId: runner.id, runnerRole: runner.runnerRole };
     },
   );
 
-  app.post("/api/v1/runners/heartbeat", async (request, reply) => {
-    const token = bearerToken(request.headers.authorization);
-    if (!token) return reply.status(401).send({ error: "missing_token" });
-    const runner = authenticateRunner(storage, token);
-    if (!runner) return reply.status(401).send({ error: "invalid_token" });
-    touchRunner(storage, runner.id);
-    const assignment = claimNextRun(storage, runner.id);
-    return { runnerId: runner.id, assignment };
-  });
+  app.post<{ Querystring: { claim?: string } }>(
+    "/api/v1/runners/heartbeat",
+    async (request, reply) => {
+      const token = bearerToken(request.headers.authorization);
+      if (!token) return reply.status(401).send({ error: "missing_token" });
+      const runner = authenticateRunner(storage, token);
+      if (!runner) return reply.status(401).send({ error: "invalid_token" });
+      touchRunner(storage, runner.id);
+      expireLostRuns(storage, resolveRunnerLeaseMs());
+      // A busy runner sends ?claim=false to renew its lease without taking a second run.
+      const assignment = request.query.claim === "false" ? null : claimNextRun(storage, runner.id);
+      return { runnerId: runner.id, assignment };
+    },
+  );
 
   app.post<{
     Params: { runId: string };
@@ -181,7 +240,14 @@ export function buildApp(options: AppOptions): FastifyInstance {
       branch?: string | null;
       workspacePath?: string | null;
       events?: { eventType: string; payload: unknown }[];
-      pullRequest?: { url: string; number: number; headSha: string; branch: string };
+      pullRequest?: {
+        url: string;
+        number: number;
+        headSha: string;
+        branch: string;
+        base?: string | null;
+      };
+      verdict?: { verdict: "pass" | "fail"; commitSha: string; details?: string };
     };
   }>("/api/v1/runs/:runId/complete", async (request, reply) => {
     const token = bearerToken(request.headers.authorization);
@@ -189,13 +255,17 @@ export function buildApp(options: AppOptions): FastifyInstance {
     const runner = authenticateRunner(storage, token);
     if (!runner) return reply.status(401).send({ error: "invalid_token" });
     const run = storage.db
-      .prepare(`SELECT work_item_id FROM runs WHERE id = ?`)
-      .get(request.params.runId) as { work_item_id: string } | undefined;
+      .prepare(`SELECT work_item_id, runner_id FROM runs WHERE id = ?`)
+      .get(request.params.runId) as { work_item_id: string; runner_id: string | null } | undefined;
     if (!run) return reply.status(404).send({ error: "run_not_found" });
+    if (run.runner_id !== runner.id) {
+      return reply.status(403).send({ error: "run_not_owned" });
+    }
     finishRun(storage, request.params.runId, run.work_item_id, request.body);
-    await tryAutoReviewerVerdict(storage, runner, run.work_item_id, request.body.events);
+    // The verdict is an explicit field bound to a commit; nothing is inferred from transcript text.
+    const verdict = recordReviewerVerdict(storage, runner, run.work_item_id, request.body.verdict);
     await syncCiForWorkItem(storage, run.work_item_id);
-    return { ok: true };
+    return verdict?.accepted ? { ok: true, verdict } : { ok: true };
   });
 
   app.post("/api/v1/github/installation-token", async (request, reply) => {
@@ -233,19 +303,21 @@ export function buildApp(options: AppOptions): FastifyInstance {
       request.body.details,
     );
     if (!result.ok) return reply.status(403).send({ error: result.error });
-    const owner = process.env.GITHUB_OWNER;
-    const repo = process.env.GITHUB_REPO;
-    if (owner && repo) {
-      const gate = canLeaveVerify(storage, request.body.workItemId);
-      await publishGateCheck({
-        owner,
-        repo,
-        headSha: request.body.commitSha,
-        conclusion: gate.allowed ? "success" : "pending",
-      }).catch(() => undefined);
-    }
+    await syncCiForWorkItem(storage, request.body.workItemId);
     return { ok: true };
   });
+
+  app.post<{ Body: { state: string } }>(
+    "/api/v1/github/app-setup/state",
+    async (request, reply) => {
+      if (!(await requireOperator(request, reply))) return reply;
+      if (!isValidSetupState(request.body?.state)) {
+        return reply.status(400).send({ error: "invalid_state" });
+      }
+      const saved = saveGitHubAppSetupState(storage, request.body.state);
+      return { ok: true, expiresAt: saved.expiresAt };
+    },
+  );
 
   app.post<{
     Body: {
@@ -254,19 +326,17 @@ export function buildApp(options: AppOptions): FastifyInstance {
       url: string;
       headSha: string;
       branch: string;
+      base?: string | null;
     };
   }>("/api/v1/smoke/pull-request", async (request, reply) => {
-    const setup = process.env.MDT_RUNNER_SETUP_TOKEN;
-    const headerToken = bearerToken(request.headers.authorization);
-    if (setup && headerToken !== setup) {
-      return reply.status(401).send({ error: "invalid_setup_token" });
-    }
+    if (!(await requireOperator(request, reply))) return reply;
     upsertPullRequest(storage, {
       workItemId: request.body.workItemId,
       number: request.body.number,
       url: request.body.url,
       headSha: request.body.headSha,
       branch: request.body.branch,
+      base: request.body.base ?? null,
     });
     return { ok: true };
   });
@@ -277,7 +347,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
       headSha: string;
       checks: { name: string; conclusion: string | null; app?: { slug?: string } }[];
     };
-  }>("/api/v1/gates/ci", async (request) => {
+  }>("/api/v1/gates/ci", async (request, reply) => {
+    if (!(await requireOperator(request, reply))) return reply;
     refreshCiCacheFromChecks(
       storage,
       request.body.workItemId,
@@ -300,7 +371,11 @@ export function buildApp(options: AppOptions): FastifyInstance {
         pr?.headSha != null
           ? getCiChecksForHead(storage, request.params.workItemId, pr.headSha)
           : [];
-      return { gate, pullRequest: pr, ciChecks };
+      const verdict =
+        pr?.headSha != null
+          ? getReviewerVerdict(storage, request.params.workItemId, pr.headSha)
+          : null;
+      return { gate, pullRequest: pr, ciChecks, verdict };
     },
   );
 

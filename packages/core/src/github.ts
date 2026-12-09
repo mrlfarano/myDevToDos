@@ -7,18 +7,21 @@ export type PullRequestRecord = {
   url: string;
   headSha: string | null;
   branch: string | null;
+  /** Target branch of the draft pull request; `main` unless the runner was told otherwise. */
+  base: string | null;
 };
 
 export function upsertPullRequest(storage: Storage, record: PullRequestRecord): void {
   storage.db
     .prepare(
-      `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, base, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(work_item_id) DO UPDATE SET
          number = excluded.number,
          url = excluded.url,
          head_sha = excluded.head_sha,
          branch = excluded.branch,
+         base = excluded.base,
          updated_at = excluded.updated_at`,
     )
     .run(
@@ -27,6 +30,7 @@ export function upsertPullRequest(storage: Storage, record: PullRequestRecord): 
       record.url,
       record.headSha,
       record.branch,
+      record.base ?? null,
       new Date().toISOString(),
     );
 }
@@ -34,7 +38,7 @@ export function upsertPullRequest(storage: Storage, record: PullRequestRecord): 
 export function getPullRequest(storage: Storage, workItemId: string): PullRequestRecord | null {
   const row = storage.db
     .prepare(
-      `SELECT work_item_id, number, url, head_sha, branch FROM pull_requests WHERE work_item_id = ?`,
+      `SELECT work_item_id, number, url, head_sha, branch, base FROM pull_requests WHERE work_item_id = ?`,
     )
     .get(workItemId) as
     | {
@@ -43,6 +47,7 @@ export function getPullRequest(storage: Storage, workItemId: string): PullReques
         url: string;
         head_sha: string | null;
         branch: string | null;
+        base: string | null;
       }
     | undefined;
   if (!row) return null;
@@ -52,6 +57,7 @@ export function getPullRequest(storage: Storage, workItemId: string): PullReques
     url: row.url,
     headSha: row.head_sha,
     branch: row.branch,
+    base: row.base,
   };
 }
 
@@ -61,7 +67,21 @@ export function isRequiredCiCheckName(name: string): boolean {
   return base === "ci" || base === "verify";
 }
 
-/** CI counts only when the named check succeeded from GitHub Actions. */
+/** Conclusions that mean a required check ran and did not pass. */
+const FAILED_CONCLUSIONS = new Set([
+  "failure",
+  "timed_out",
+  "cancelled",
+  "action_required",
+  "startup_failure",
+  "stale",
+]);
+
+/**
+ * CI counts only when every required check concluded `success` from GitHub Actions
+ * on this commit. A failed check is a failure (not "still waiting"); `skipped` and
+ * `neutral` never count as a pass (T1.15).
+ */
 export function evaluateCiChecks(
   checks: { name: string; conclusion: string | null; app?: { slug?: string } | null }[],
 ): "success" | "pending" | "failure" {
@@ -71,12 +91,8 @@ export function evaluateCiChecks(
     (check) => check.conclusion !== "skipped" && check.conclusion !== "neutral",
   );
   if (actionable.length === 0) return "failure";
-  if (
-    actionable.every(
-      (check) => check.conclusion === "success" && check.app?.slug === "github-actions",
-    )
-  ) {
-    return "success";
+  if (actionable.some((check) => FAILED_CONCLUSIONS.has(check.conclusion ?? ""))) {
+    return "failure";
   }
   if (
     actionable.some(
@@ -85,7 +101,8 @@ export function evaluateCiChecks(
   ) {
     return "failure";
   }
-  return "pending";
+  if (actionable.some((check) => check.conclusion !== "success")) return "pending";
+  return "success";
 }
 
 export type CiCheckSnapshot = {

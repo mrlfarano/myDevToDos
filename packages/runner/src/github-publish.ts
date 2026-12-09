@@ -4,6 +4,27 @@ import { createDraftPullRequest } from "@mydevtodos/core";
 
 const execFileAsync = promisify(execFile);
 
+/** Base branch of draft pull requests; the dogfood runs on a branch other than main. */
+export function prBaseBranch(): string {
+  return process.env.MDT_PR_BASE ?? "main";
+}
+
+/**
+ * Git environment for one command. With a token, the credential goes through a
+ * config variable in the environment, never into the remote URL, the process list or an
+ * error message.
+ */
+export function gitAuthEnv(token?: string | null): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  if (token) {
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+    env.GIT_CONFIG_COUNT = "1";
+    env.GIT_CONFIG_KEY_0 = "http.extraHeader";
+    env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
+  }
+  return env;
+}
+
 export async function pushBranchWithToken(params: {
   repoRoot: string;
   branch: string;
@@ -11,11 +32,11 @@ export async function pushBranchWithToken(params: {
   repo: string;
   token: string;
 }): Promise<void> {
-  const remote = `https://x-access-token:${params.token}@github.com/${params.owner}/${params.repo}.git`;
-  await execFileAsync("git", ["push", remote, `HEAD:${params.branch}`], {
-    cwd: params.repoRoot,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-  });
+  await execFileAsync(
+    "git",
+    ["push", `https://github.com/${params.owner}/${params.repo}.git`, `HEAD:${params.branch}`],
+    { cwd: params.repoRoot, env: gitAuthEnv(params.token) },
+  );
 }
 
 export async function pushBranchAndOpenDraftPr(params: {
@@ -27,10 +48,12 @@ export async function pushBranchAndOpenDraftPr(params: {
   title: string;
   body: string;
   installationToken?: string;
-}): Promise<{ url: string; number: number; headSha: string }> {
+}): Promise<{ url: string; number: number; headSha: string; base: string }> {
   const sha = (
     await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: params.repoRoot })
   ).stdout.trim();
+  const base = prBaseBranch();
+  const prBody = `${params.body}\n\n---\nmyDevToDos issue: #${params.issueNumber}`;
 
   if (params.installationToken) {
     await pushBranchWithToken({
@@ -40,21 +63,22 @@ export async function pushBranchAndOpenDraftPr(params: {
       repo: params.repo,
       token: params.installationToken,
     });
-    const prBody = `${params.body}\n\n---\nmyDevToDos issue: #${params.issueNumber}`;
     const pr = await createDraftPullRequest({
       owner: params.owner,
       repo: params.repo,
       title: params.title,
       body: prBody,
       head: params.branch,
-      base: "main",
+      base,
       token: params.installationToken,
     });
-    return { url: pr.url, number: pr.number, headSha: sha };
+    return { url: pr.url, number: pr.number, headSha: sha, base };
   }
 
-  await execFileAsync("git", ["push", "-u", "origin", params.branch], { cwd: params.repoRoot });
-  const prBody = `${params.body}\n\n---\nmyDevToDos issue: #${params.issueNumber}`;
+  await execFileAsync("git", ["push", "-u", "origin", params.branch], {
+    cwd: params.repoRoot,
+    env: gitAuthEnv(),
+  });
   const { stdout } = await execFileAsync(
     "gh",
     [
@@ -68,7 +92,7 @@ export async function pushBranchAndOpenDraftPr(params: {
       "--head",
       params.branch,
       "--base",
-      "main",
+      base,
     ],
     { cwd: params.repoRoot },
   );
@@ -77,5 +101,5 @@ export async function pushBranchAndOpenDraftPr(params: {
     cwd: params.repoRoot,
   });
   const number = (JSON.parse(numOut) as { number: number }).number;
-  return { url, number, headSha: sha };
+  return { url, number, headSha: sha, base };
 }

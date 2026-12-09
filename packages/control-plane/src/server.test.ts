@@ -1,14 +1,43 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { loadPipelineFromString } from "@mydevtodos/core";
 import { openStorage } from "@mydevtodos/storage";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "./app.js";
+
+const SETUP_TOKEN = "test-setup-token";
+const REVIEWER_SETUP_TOKEN = "test-reviewer-setup-token";
+const OPERATOR = { authorization: `Bearer ${SETUP_TOKEN}` };
+const REVIEWER_OPERATOR = { authorization: `Bearer ${REVIEWER_SETUP_TOKEN}` };
 
 describe("control-plane", () => {
   let app: ReturnType<typeof buildApp>;
 
+  beforeEach(() => {
+    // Operator routes fail closed without a setup token; the tests configure both.
+    process.env.MDT_RUNNER_SETUP_TOKEN = SETUP_TOKEN;
+    process.env.MDT_REVIEWER_SETUP_TOKEN = REVIEWER_SETUP_TOKEN;
+    delete process.env.MDT_DEV_OPEN_REGISTRATION;
+  });
+
   afterEach(async () => {
     if (app) await app.close();
+    delete process.env.MDT_RUNNER_SETUP_TOKEN;
+    delete process.env.MDT_DEV_OPEN_REGISTRATION;
+    delete process.env.MDT_REVIEWER_SETUP_TOKEN;
   });
+
+  /** A run result is only accepted from the runner that claimed the run. */
+  const claimFirstRun = async (token: string) => {
+    const claimed = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/heartbeat",
+      headers: { authorization: `Bearer ${token}` },
+      payload: {},
+    });
+    return (claimed.json() as { assignment: { runId: string } | null }).assignment;
+  };
 
   it("returns ok when the database and pipeline are reachable", async () => {
     const storage = openStorage(":memory:");
@@ -55,6 +84,7 @@ roles:
     await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "99",
@@ -66,6 +96,7 @@ roles:
     const dispatch = await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "99",
@@ -99,6 +130,7 @@ stages:
     await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "7",
@@ -110,6 +142,7 @@ stages:
     const blocked = await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "7",
@@ -147,11 +180,13 @@ roles:
     await app.inject({
       method: "POST",
       url: "/api/v1/runners/register",
+      headers: REVIEWER_OPERATOR,
       payload: { name: "rev", token: "rev-secret", runnerRole: "reviewer" },
     });
     await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "88",
@@ -169,6 +204,7 @@ roles:
     await app.inject({
       method: "POST",
       url: "/api/v1/gates/ci",
+      headers: OPERATOR,
       payload: {
         workItemId,
         headSha: "head88",
@@ -185,6 +221,7 @@ roles:
     const entered = await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "88",
@@ -207,6 +244,7 @@ roles:
     const register = await app.inject({
       method: "POST",
       url: "/api/v1/runners/register",
+      headers: OPERATOR,
       payload: { name: "r", token: "secret-runner" },
     });
     expect(register.statusCode).toBe(200);
@@ -237,11 +275,13 @@ roles:
     await app.inject({
       method: "POST",
       url: "/api/v1/runners/register",
+      headers: OPERATOR,
       payload: { name: "impl", token: "impl-tok", runnerRole: "implementer" },
     });
     await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "61",
@@ -254,6 +294,7 @@ roles:
       runs: { id: string }[];
     };
     const id = runId.runs[0]?.id;
+    expect((await claimFirstRun("impl-tok"))?.runId).toBe(id);
     await app.inject({
       method: "POST",
       url: `/api/v1/runs/${id}/complete`,
@@ -297,11 +338,13 @@ roles:
     await app.inject({
       method: "POST",
       url: "/api/v1/runners/register",
+      headers: OPERATOR,
       payload: { name: "impl", token: "impl-tok2", runnerRole: "implementer" },
     });
     await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "62",
@@ -314,6 +357,7 @@ roles:
       runs: { id: string }[];
     };
     const id = runId.runs[0]?.id;
+    expect((await claimFirstRun("impl-tok2"))?.runId).toBe(id);
     await app.inject({
       method: "POST",
       url: `/api/v1/runs/${id}/complete`,
@@ -358,11 +402,13 @@ roles:
     await app.inject({
       method: "POST",
       url: "/api/v1/runners/register",
+      headers: OPERATOR,
       payload: { name: "impl", token: "impl-secret", runnerRole: "implementer" },
     });
     await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "50",
@@ -374,6 +420,7 @@ roles:
     const runList = await app.inject({ method: "GET", url: "/api/v1/runs" });
     const runId = (runList.json() as { runs: { id: string }[] }).runs[0]?.id;
     expect(runId).toBeDefined();
+    expect((await claimFirstRun("impl-secret"))?.runId).toBe(runId);
     const complete = await app.inject({
       method: "POST",
       url: `/api/v1/runs/${runId}/complete`,
@@ -392,6 +439,7 @@ roles:
     await app.inject({
       method: "POST",
       url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
       payload: {
         host: "github",
         hostId: "50",
@@ -440,6 +488,7 @@ stages:
     await app.inject({
       method: "POST",
       url: "/api/v1/gates/ci",
+      headers: OPERATOR,
       payload: {
         workItemId,
         headSha: "sha42",
@@ -460,13 +509,12 @@ stages:
   });
 
   it("seeds pull request via smoke API with setup token (PH1 remote gate smoke)", async () => {
-    process.env.MDT_RUNNER_SETUP_TOKEN = "smoke-setup";
     const storage = openStorage(":memory:");
     app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
     const response = await app.inject({
       method: "POST",
       url: "/api/v1/smoke/pull-request",
-      headers: { authorization: "Bearer smoke-setup" },
+      headers: OPERATOR,
       payload: {
         workItemId: "github:99",
         number: 1,
@@ -480,7 +528,247 @@ stages:
       .prepare(`SELECT head_sha FROM pull_requests WHERE work_item_id = 'github:99'`)
       .get() as { head_sha: string };
     expect(row.head_sha).toBe("abc");
+  });
+
+  it("refuses operator routes without the setup token and fails closed when none is set", async () => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      `
+version: 0
+stages:
+  - name: Build
+    kind: agent
+    role: implementer
+roles:
+  implementer:
+    runtime: claude-code
+`,
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const issue = {
+      host: "github",
+      hostId: "71",
+      title: "Unauthorized",
+      body: "Criteria",
+      labels: ["agent:delegate", "stage:build"],
+    };
+    const postIssue = (headers: Record<string, string>) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/integrations/github/issues",
+        headers,
+        payload: issue,
+      });
+    expect((await postIssue({})).statusCode).toBe(401);
+    expect((await postIssue({ authorization: "Bearer not-the-token" })).statusCode).toBe(401);
+    const open = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      payload: { name: "impl", token: "impl-open", runnerRole: "implementer" },
+    });
+    expect(open.statusCode).toBe(401);
+    const anonymousCi = await app.inject({
+      method: "POST",
+      url: "/api/v1/gates/ci",
+      payload: { workItemId: "github:71", headSha: "abc", checks: [] },
+    });
+    expect(anonymousCi.statusCode).toBe(401);
+    expect((await app.inject({ method: "GET", url: "/api/v1/runs" })).json()).toEqual({ runs: [] });
+
     delete process.env.MDT_RUNNER_SETUP_TOKEN;
+    expect((await postIssue({ authorization: "Bearer anything" })).statusCode).toBe(503);
+    const noTokenRegister = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      payload: { name: "impl2", token: "impl-two", runnerRole: "implementer" },
+    });
+    expect(noTokenRegister.statusCode).toBe(503);
+    expect((noTokenRegister.json() as { error: string }).error).toBe("setup_token_not_configured");
+
+    process.env.MDT_DEV_OPEN_REGISTRATION = "1";
+    delete process.env.MDT_REVIEWER_SETUP_TOKEN;
+    const devOpen = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      payload: { name: "impl3", token: "impl-three", runnerRole: "implementer" },
+    });
+    expect(devOpen.statusCode).toBe(200);
+    const devOpenReviewer = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      payload: { name: "rev3", token: "rev-three", runnerRole: "reviewer" },
+    });
+    expect(devOpenReviewer.statusCode).toBe(503);
+    expect((devOpenReviewer.json() as { error: string }).error).toBe(
+      "reviewer_setup_token_not_configured",
+    );
+  });
+
+  it("registers a reviewer only with the reviewer setup token", async () => {
+    delete process.env.MDT_REVIEWER_SETUP_TOKEN;
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const payload = { name: "rev", token: "rev-secret", runnerRole: "reviewer" };
+    const notConfigured = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: OPERATOR,
+      payload,
+    });
+    expect(notConfigured.statusCode).toBe(503);
+    expect((notConfigured.json() as { error: string }).error).toBe(
+      "reviewer_setup_token_not_configured",
+    );
+
+    process.env.MDT_REVIEWER_SETUP_TOKEN = REVIEWER_SETUP_TOKEN;
+    const wrongSecret = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: OPERATOR,
+      payload,
+    });
+    expect(wrongSecret.statusCode).toBe(401);
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: REVIEWER_OPERATOR,
+      payload,
+    });
+    expect(accepted.statusCode).toBe(200);
+  });
+
+  it("records the explicit verdict sent with a reviewer run result and refuses other senders (T1.16)", async () => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      `
+version: 0
+stages:
+  - name: Build
+    kind: agent
+    role: implementer
+  - name: Verify
+    kind: mixed
+    role: reviewer
+roles:
+  implementer:
+    runtime: claude-code
+  reviewer:
+    runtime: claude-code
+`,
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const register = (headers: Record<string, string>, payload: Record<string, unknown>) =>
+      app.inject({ method: "POST", url: "/api/v1/runners/register", headers, payload });
+    expect(
+      (
+        await register(OPERATOR, {
+          name: "impl",
+          token: "impl-verdict",
+          runnerRole: "implementer",
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await register(REVIEWER_OPERATOR, {
+          name: "rev",
+          token: "rev-verdict",
+          runnerRole: "reviewer",
+        })
+      ).statusCode,
+    ).toBe(200);
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
+      payload: {
+        host: "github",
+        hostId: "73",
+        title: "Verdict",
+        body: "Criteria",
+        labels: ["agent:delegate", "stage:verify"],
+      },
+    });
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, base, updated_at)
+         VALUES ('github:73', 73, 'https://example/pr/73', 'head73000', 'mdt/73', 'main', datetime('now'))`,
+      )
+      .run();
+    const list = (await app.inject({ method: "GET", url: "/api/v1/runs" })).json() as {
+      runs: { id: string; role: string | null }[];
+    };
+    const reviewRun = list.runs.find((run) => run.role === "reviewer");
+    const runId = reviewRun?.id ?? "";
+    expect(runId).toBeTruthy();
+
+    const renew = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/heartbeat?claim=false",
+      headers: { authorization: "Bearer rev-verdict" },
+      payload: {},
+    });
+    expect(renew.statusCode).toBe(200);
+    expect((renew.json() as { assignment?: unknown }).assignment).toBeNull();
+    const assignment = await claimFirstRun("rev-verdict");
+    expect(assignment?.runId).toBe(runId);
+    expect(assignment).toMatchObject({ candidate: { headSha: "head73000", base: "main" } });
+
+    const notOwner = await app.inject({
+      method: "POST",
+      url: `/api/v1/runs/${runId}/complete`,
+      headers: { authorization: "Bearer impl-verdict" },
+      payload: { status: "succeeded" },
+    });
+    expect(notOwner.statusCode).toBe(403);
+    expect((notOwner.json() as { error: string }).error).toBe("run_not_owned");
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: `/api/v1/runs/${runId}/complete`,
+      headers: { authorization: "Bearer rev-verdict" },
+      payload: {
+        status: "failed",
+        events: [
+          {
+            eventType: "message",
+            payload: { type: "message", role: "assistant", text: "Criterion 2 is not met." },
+          },
+        ],
+        verdict: { verdict: "fail", commitSha: "head73000", details: "Criterion 2 is not met." },
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+    expect((accepted.json() as { verdict?: unknown }).verdict).toMatchObject({
+      accepted: true,
+      verdict: "fail",
+      commitSha: "head73000",
+    });
+    const gate = await app.inject({ method: "GET", url: "/api/v1/work-items/github:73/gate" });
+    // The gate answers with the verdict recorded for the current pull request head.
+    expect((gate.json() as { gate?: { allowed: boolean } }).gate?.allowed).toBe(false);
+    expect((gate.json() as { verdict?: { verdict: string; details?: string } }).verdict).toEqual(
+      expect.objectContaining({ verdict: "fail", details: "Criterion 2 is not met." }),
+    );
+  });
+
+  it("records a manifest setup state and rejects weak values", async () => {
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const post = (headers: Record<string, string>, state: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/github/app-setup/state",
+        headers,
+        payload: { state },
+      });
+    expect((await post({}, "e".repeat(32))).statusCode).toBe(401);
+    expect((await post(OPERATOR, "short")).statusCode).toBe(400);
+    const saved = await post(OPERATOR, "e".repeat(32));
+    expect(saved.statusCode).toBe(200);
+    expect((saved.json() as { expiresAt: string }).expiresAt).toBeTruthy();
   });
 
   it("returns manifest conversion instructions on github app callback", async () => {
@@ -492,5 +780,50 @@ stages:
     });
     expect(response.statusCode).toBe(200);
     expect(response.body).toContain("./scripts/convert-github-app-manifest.sh test-manifest-code");
+  });
+
+  it("refuses a manifest callback whose state was not recorded when auto-convert is on", async () => {
+    const previous = process.env.MDT_GITHUB_APP_AUTO_CONVERT;
+    const previousRoot = process.env.MDT_REPO_ROOT;
+    const repoRoot = mkdtempSync(join(tmpdir(), "mdt-callback-"));
+    mkdirSync(join(repoRoot, "scripts"));
+    writeFileSync(
+      join(repoRoot, "scripts", "convert-github-app-manifest.sh"),
+      "#!/bin/sh\necho converted >&2\nexit 1\n",
+      { mode: 0o755 },
+    );
+    process.env.MDT_GITHUB_APP_AUTO_CONVERT = "1";
+    process.env.MDT_REPO_ROOT = repoRoot;
+    try {
+      const storage = openStorage(":memory:");
+      app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+      const callback = (query: string) =>
+        app.inject({ method: "GET", url: `/github/app/callback${query}` });
+      const saved = await app.inject({
+        method: "POST",
+        url: "/api/v1/github/app-setup/state",
+        headers: OPERATOR,
+        payload: { state: "f".repeat(32) },
+      });
+      expect(saved.statusCode).toBe(200);
+      const noState = await callback("?code=abc");
+      expect(noState.statusCode).toBe(400);
+      expect(noState.body).toContain("state_missing");
+      const wrongState = await callback("?code=abc&state=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+      expect(wrongState.statusCode).toBe(400);
+      expect(wrongState.body).toContain("state_mismatch");
+      const known = await callback("?code=abc&state=ffffffffffffffffffffffffffffffff");
+      // The state was accepted; the stub converter then refuses, which is not this test's subject.
+      expect(known.statusCode).toBe(500);
+      const replay = await callback("?code=abc&state=ffffffffffffffffffffffffffffffff");
+      expect(replay.statusCode).toBe(400);
+      expect(replay.body).toContain("no_state_recorded");
+    } finally {
+      if (previous === undefined) delete process.env.MDT_GITHUB_APP_AUTO_CONVERT;
+      else process.env.MDT_GITHUB_APP_AUTO_CONVERT = previous;
+      if (previousRoot === undefined) delete process.env.MDT_REPO_ROOT;
+      else process.env.MDT_REPO_ROOT = previousRoot;
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
   });
 });

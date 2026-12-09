@@ -15,7 +15,8 @@ WEBHOOK="${BASE}/github/webhooks"
 OUT="${MDT_SETUP_PAGE:-${TMPDIR:-/tmp}/mydevtodos-github-app-setup.html}"
 export MANIFEST CALLBACK WEBHOOK OUT
 
-# A random value GitHub returns unchanged on the redirect (not verified by the callback yet).
+# A random value GitHub returns unchanged on the redirect; the callback only converts a
+# registration whose state it has on record (POST /api/v1/github/app-setup/state, one use, one hour).
 STATE="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')"
 export STATE
 
@@ -51,6 +52,20 @@ const html = `<!doctype html>
 fs.writeFileSync(process.env.OUT, html, { mode: 0o600 });
 NODE
 
+# Record the state on the control plane so the callback accepts this registration.
+if [ -n "${MDT_CONTROL_PLANE_URL:-}" ] && [ -n "${MDT_RUNNER_SETUP_TOKEN:-}" ]; then
+  curl -fsS -X POST "${MDT_CONTROL_PLANE_URL%/}/api/v1/github/app-setup/state" \
+    -H "authorization: Bearer ${MDT_RUNNER_SETUP_TOKEN}" \
+    -H 'content-type: application/json' \
+    -d "{\"state\":\"${STATE}\"}" >/dev/null \
+    || { echo "Could not record the state on ${MDT_CONTROL_PLANE_URL}; the callback will refuse it." >&2; exit 1; }
+  echo "State recorded on ${MDT_CONTROL_PLANE_URL} (one use, expires in one hour)."
+else
+  echo "State NOT recorded: run this with MDT_CONTROL_PLANE_URL and MDT_RUNNER_SETUP_TOKEN set," >&2
+  echo "or the callback refuses the redirect. Without them, turn MDT_GITHUB_APP_AUTO_CONVERT off" >&2
+  echo "and convert the code by hand (step 2)." >&2
+fi
+
 echo "Repository: $REPO"
 echo "Control plane callback base: $BASE"
 echo ""
@@ -59,11 +74,11 @@ echo "   $OUT"
 echo "   It posts the manifest to GitHub. App names are unique on GitHub: if the name is taken,"
 echo "   choose another name on the form."
 echo ""
-echo "   Hammer (Funnel): MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net $0"
+echo "   Hammer: MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL_PLANE_URL=http://127.0.0.1:9080 $0"
 echo "   Local/docker:   MDT_PUBLIC_URL=http://localhost:8080 $0"
 echo ""
-echo "2. GitHub redirects to ${CALLBACK}?code=… within one hour. A control plane with"
-echo "   MDT_GITHUB_APP_AUTO_CONVERT=1 converts it and writes github-app.env."
+echo "2. GitHub redirects to ${CALLBACK}?code=…&state=… within one hour. A control plane with"
+echo "   MDT_GITHUB_APP_AUTO_CONVERT=1 converts it when the state was recorded above and writes github-app.env."
 echo "   Without it: ./scripts/convert-github-app-manifest.sh <code>   (file mode 0600, not committed)"
 echo ""
 echo "3. Install the App on $REPO (Install App, Only select repositories)."
