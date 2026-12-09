@@ -48,13 +48,14 @@ export async function startApp(
   port: number,
   options: { storage?: Storage; ciSyncIntervalMs?: number } = {},
 ) {
-  await app.listen({ port, host: "0.0.0.0" });
   if (options.storage) {
     const stop = startCiSyncLoop(
       options.storage,
       options.ciSyncIntervalMs ?? resolveCiSyncIntervalMs(),
     );
+    // Hooks must be registered before listen; Fastify refuses them afterwards.
     app.addHook("onClose", async () => stop());
   }
+  await app.listen({ port, host: "0.0.0.0" });
   return app;
 }

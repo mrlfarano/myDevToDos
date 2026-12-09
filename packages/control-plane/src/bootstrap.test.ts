@@ -1,8 +1,10 @@
 import { openStorage } from "@mydevtodos/storage";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildApp } from "./app.js";
 import {
   DEFAULT_CI_SYNC_INTERVAL_MS,
   resolveCiSyncIntervalMs,
+  startApp,
   startCiSyncLoop,
 } from "./bootstrap.js";
 
@@ -34,7 +36,12 @@ describe("CI sync loop", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    storage.db.close();
+    // buildApp closes the storage itself when the app closes.
+    try {
+      storage.db.close();
+    } catch {
+      // already closed
+    }
     delete process.env.GITHUB_OWNER;
     delete process.env.GITHUB_REPO;
     delete process.env.GITHUB_TOKEN;
@@ -56,6 +63,22 @@ describe("CI sync loop", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(fetchMock).not.toHaveBeenCalled();
     stop();
+  });
+
+  it("startApp listens with the sync loop attached and closes cleanly", async () => {
+    const app = await startApp(
+      buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" }),
+      0,
+      {
+        storage,
+        ciSyncIntervalMs: 0,
+      },
+    );
+    expect(app.server.listening).toBe(true);
+    const res = await app.inject({ method: "GET", url: "/health" });
+    expect(res.statusCode).toBe(200);
+    await app.close();
+    expect(app.server.listening).toBe(false);
   });
 
   it("resolveCiSyncIntervalMs reads the setting and falls back to the default", () => {
