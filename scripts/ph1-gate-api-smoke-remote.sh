@@ -137,7 +137,9 @@ if ! echo "$entered" | grep -q review_entered; then
   exit 1
 fi
 
-# The identity is gone afterwards: the revoked reviewer cannot act again.
+# The identity is gone afterwards: revoked by the operator, the reviewer cannot act again.
+revoked_now="$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "${BASE}/api/v1/runners/${RUNNER_ID}" -H "$(operator)")"
+[[ "$revoked_now" == "200" ]] || { echo "revoking the reviewer answered ${revoked_now}, expected 200" >&2; exit 1; }
 revoked="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/v1/runners/heartbeat" \
   -H 'content-type: application/json' -H "$(reviewer)" -d '{}')"
 [[ "$revoked" == "401" ]] || { echo "revoked reviewer still answered ${revoked}, expected 401" >&2; exit 1; }
