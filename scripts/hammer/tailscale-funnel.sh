@@ -10,7 +10,7 @@ if [ -f "$ROOT/.env" ]; then
   set +a
 fi
 PORT="${PORT:-9080}"
-FUNNEL_HOST="${MDT_FUNNEL_HOST:-hammer.tailf3701e.ts.net}"
+FUNNEL_HOST="${MDT_FUNNEL_HOST:-hammer-1.tailf3701e.ts.net}"
 PUBLIC="${MDT_PUBLIC_URL:-https://${FUNNEL_HOST}}"
 PUBLIC="${PUBLIC%/}"
 

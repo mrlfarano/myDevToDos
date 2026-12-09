@@ -10,3 +10,6 @@ data/
 !.env.example
 coverage/
 .turbo/
+# GitHub App registration output (private key) and downloaded keys
+github-app.env
+*.pem

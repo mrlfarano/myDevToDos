@@ -15,18 +15,45 @@ Set on the control plane (see [`.env.example`](../.env.example)):
 - `GITHUB_APP_INSTALLATION_ID`
 - `GITHUB_OWNER` / `GITHUB_REPO`
 
-## Manifest flow (one hour)
+## Registering the App
 
-Starter manifest: [`scripts/github-app-manifest.json`](../scripts/github-app-manifest.json). [`scripts/setup-github-app.sh`](../scripts/setup-github-app.sh) embeds your control plane URL (default `https://hammer.tailf3701e.ts.net` for Tailscale Funnel dogfood; local/docker: `MDT_PUBLIC_URL=http://localhost:8080`). Start Funnel on Hammer with [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh). Callback: `/github/app/callback`.
+Two routes end with the same environment: by hand in the GitHub settings, or through the manifest flow (a form posted to GitHub). The callback URL is `{MDT_PUBLIC_URL}/github/app/callback` (Hammer: `https://hammer-1.tailf3701e.ts.net`; local: `MDT_PUBLIC_URL=http://localhost:8080`).
 
-1. Run `./scripts/setup-github-app.sh` and open the manifest URL in a browser. GitHub redirects to `{MDT_PUBLIC_URL}/github/app/callback?code=…` (Funnel must be public for Hammer; for bootstrap only you may use `MDT_PUBLIC_URL=http://127.0.0.1:8080` with a local control plane).
-2. Convert within one hour: `./scripts/convert-github-app-manifest.sh <code>` → writes `github-app.env` (not committed).
-3. Install the app on the dogfood repository; set `GITHUB_APP_INSTALLATION_ID` in that file.
-4. Merge onto the control plane: `./scripts/hammer/merge-env-file.sh ./github-app.env` (Hammer) or `./scripts/apply-github-app-env-coolify.sh ./github-app.env` + Coolify `manage_env`, then restart/redeploy.
-5. On Hammer with `gh` on PATH, set `MDT_GITHUB_APP_AUTO_CONVERT=1` and `MDT_REPO_ROOT` to the clone path so `/github/app/callback` runs `convert-github-app-manifest.sh` automatically.
-6. Verify: `EXPECT_INSTALLATION_TOKEN=200 npm run verify:ph1:live` (or Hammer `installation-token-smoke.sh`).
+### By hand (how the dogfood App was set up on Dec 9, 2026)
 
-If the manifest expires, regenerate and reinstall; document the retry in your runbook.
+1. Open <https://github.com/settings/apps/new>. Name (unique on GitHub), homepage URL, redirect URI `{MDT_PUBLIC_URL}/github/app/callback`. Webhook: leave Active off. Repository permissions: Contents read and write, Pull requests read and write, Checks read and write (Metadata becomes read-only by itself). Events: none while the webhook is inactive, because PH1 reads check runs through the REST API. Install on this account only.
+2. App settings, Credentials: **Generate a private key**. GitHub downloads the `.pem` once and never shows it again. Keep it out of logs and chat: put it into the control plane `.env` as `GITHUB_APP_PRIVATE_KEY` (newlines written as `\n`) and delete the download.
+3. Install App on the repository: **Only select repositories**.
+4. GitHub then shows `https://github.com/settings/installations/<installation id>`; that number is `GITHUB_APP_INSTALLATION_ID`.
+5. Merge into the control plane `.env` ([`scripts/hammer/merge-env-file.sh`](../scripts/hammer/merge-env-file.sh) on Hammer), restart, then `EXPECT_INSTALLATION_TOKEN=200 scripts/hammer/installation-token-smoke.sh`.
+
+Checked on Dec 9, 2026:
+
+- `GET /app` with an App JWT (JWT: `createAppJwt` in `packages/core/src/github-app.ts`) lists `permissions`; the dogfood App shows `{"checks":"write","contents":"write","metadata":"read","pull_requests":"write"}`.
+- The webhook stays inactive: PH1 reads check runs through the REST API and the control plane has no receiver for `/github/webhooks` until T5.4.
+- Installation tokens start with `ghs_`, lasted one hour and had 383 characters. GitHub's settings page announced a longer stateless format (about 520 characters), so the code assumes neither a length nor an alphabet (`redactSecrets`).
+- `GET /app/installations/{id}/repositories` answers 404 for a JWT; it takes an installation token. The `permissions` object on repository answers shows `false` for everything even when the App can write, so test a write (draft pull request, check run) instead of reading it.
+
+### Manifest flow (one hour)
+
+[`scripts/github-app-manifest.json`](../scripts/github-app-manifest.json) is the starter manifest. [`scripts/setup-github-app.sh`](../scripts/setup-github-app.sh) puts your control plane URL into it and writes an HTML page that posts the manifest to GitHub.
+
+1. Run `./scripts/setup-github-app.sh` (Hammer: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net`), open the printed file in a browser signed in to the owning account and choose **Create GitHub App**. GitHub redirects to `{MDT_PUBLIC_URL}/github/app/callback?code=…&state=…`. Start Funnel on Hammer with [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) first.
+2. Convert within one hour: `./scripts/convert-github-app-manifest.sh <code>` writes `github-app.env` (mode 0600, not committed). With `MDT_GITHUB_APP_AUTO_CONVERT=1` and `MDT_REPO_ROOT` set, the callback runs it.
+3. Install the app on the dogfood repository and set `GITHUB_APP_INSTALLATION_ID` in that file.
+4. Merge onto the control plane: `./scripts/hammer/merge-env-file.sh ./github-app.env` (Hammer) or `./scripts/apply-github-app-env-coolify.sh ./github-app.env` plus Coolify `manage_env`, then restart or redeploy.
+5. Verify: `EXPECT_INSTALLATION_TOKEN=200 npm run verify:ph1:live` (or Hammer `installation-token-smoke.sh`).
+
+What GitHub required on Dec 9, 2026:
+
+- A link `https://github.com/settings/apps/new?manifest=…` opens an **empty** form. Only a POST with a `manifest` form field prefills it, which is why the script writes a page instead of printing a link.
+- `hook_attributes.url` is required even with `active: false`.
+- The page written by the script reached the Create GitHub App form with the name filled in; the step stopped only because the name `myDevToDos` was already registered.
+- Documented keys: `redirect_url` (after registration), `callback_urls` array and `setup_url` (after installation). After the install GitHub redirects to `setup_url` with `installation_id`; the callback route answers 400 for that request today, so copy the ID from the page URL.
+
+Not done yet: the callback does not check `state`. Treat the manifest flow as a convenience for a private App on your own machine until it does.
+
+If the manifest expires, run the script again.
 
 ## Check runs read path (T1.8 acceptance #2)
 

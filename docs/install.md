@@ -54,22 +54,22 @@ After `npm run build`, verify the Verify gate locally with `npm run smoke:gate` 
 
 ## Hammer (macOS, bare metal)
 
-Host **Hammer** (`la@192.168.50.3`, macOS) runs the stack without Docker via LaunchAgents. Control plane listens on **9080** (9081 runner) because 8080/8081 are often taken locally. **Tailscale Funnel** publishes HTTPS at **https://hammer.tailf3701e.ts.net** for the UI and GitHub App OAuth (run [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) on Hammer after deploy).
+Host **Hammer** (`la@192.168.50.3`, macOS) runs the stack without Docker via LaunchAgents. Control plane listens on **9080** (9081 runner) because 8080/8081 are often taken locally. **Tailscale Funnel** publishes HTTPS at **https://hammer-1.tailf3701e.ts.net** for the UI and GitHub App OAuth (run [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) on Hammer after deploy).
 
 ```bash
 ./scripts/hammer/deploy.sh
 ```
 
-Git-clones to `~/dev/work-midnalabs/myDevToDos`, builds with nvm Node 24, creates `.env` (includes `MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net`), and loads LaunchAgents. See [`scripts/hammer/README.md`](../scripts/hammer/README.md).
+Git-clones to `~/dev/work-midnalabs/myDevToDos`, builds with nvm Node 24, creates `.env` (includes `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net`), and loads LaunchAgents. See [`scripts/hammer/README.md`](../scripts/hammer/README.md).
 
 | URL | Purpose |
 | --- | --- |
-| https://hammer.tailf3701e.ts.net | Web UI + API (Funnel) |
-| https://hammer.tailf3701e.ts.net/github/app/callback | GitHub App redirect |
+| https://hammer-1.tailf3701e.ts.net | Web UI + API (Funnel) |
+| https://hammer-1.tailf3701e.ts.net/github/app/callback | GitHub App redirect |
 | http://127.0.0.1:9080/health | Control plane (on host) |
 | http://127.0.0.1:9081/health | Runner (on host) |
 
-GitHub App setup: `MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net ./scripts/setup-github-app.sh`. For PH1 live dry run (T1.8), configure `GITHUB_APP_*` or PAT, `MDT_RUNNER_STUB=0`, and Claude auth per [`docs/github-app.md`](github-app.md).
+GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net ./scripts/setup-github-app.sh`. For PH1 live dry run (T1.8), configure `GITHUB_APP_*` or PAT, `MDT_RUNNER_STUB=0`, and Claude auth per [`docs/github-app.md`](github-app.md).
 
 ## Environment variables
 
@@ -82,4 +82,4 @@ GitHub App setup: `MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net ./scripts/set
 | `RUNNER_PORT` | runner | `8081` |
 | `MDT_HEARTBEAT_MS` | runner | `30000` |
 | `MDT_RUNNER_HEALTH_URL` | CLI | `http://127.0.0.1:8081/health` |
-| `MDT_PUBLIC_URL` | GitHub App manifest | `https://hammer.tailf3701e.ts.net` (Hammer Funnel) |
+| `MDT_PUBLIC_URL` | GitHub App manifest | `https://hammer-1.tailf3701e.ts.net` (Hammer Funnel) |

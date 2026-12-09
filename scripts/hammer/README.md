@@ -1,7 +1,7 @@
 # Deploy to Hammer
 
 SSH: `la@192.168.50.3` (macOS arm64, nvm Node 24).  
-**Public UI / GitHub App:** [https://hammer.tailf3701e.ts.net](https://hammer.tailf3701e.ts.net) via **Tailscale Funnel** → local control plane **:9080**.
+**Public UI / GitHub App:** [https://hammer-1.tailf3701e.ts.net](https://hammer-1.tailf3701e.ts.net) via **Tailscale Funnel** → local control plane **:9080**.
 
 ## Tailscale Funnel (required for GitHub App)
 
@@ -15,13 +15,15 @@ cd ~/dev/work-midnalabs/myDevToDos
 tail -f logs/com.mydevtodos.funnel.log
 ```
 
-Set in `.env`: `MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net` (added on first deploy).
+Set in `.env`: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net` (added on first deploy).
 
 Register the app from your workstation:
 
 ```bash
-MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net ./scripts/setup-github-app.sh
+MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net ./scripts/setup-github-app.sh
 ```
+
+The script writes an HTML page that posts the App manifest to GitHub; open the printed file in a browser signed in to the owning account, then follow [`docs/github-app.md`](../../docs/github-app.md#manifest-flow-one-hour).
 
 ## Deploy / update
 
@@ -44,7 +46,7 @@ EXPECT_INSTALLATION_TOKEN=200 ./scripts/hammer/installation-token-smoke.sh
 
 ## Ports
 
-- Control plane: **9080** (`PORT`) — localhost; Funnel exposes it at `https://hammer.tailf3701e.ts.net`
+- Control plane: **9080** (`PORT`) — localhost; Funnel exposes it at `https://hammer-1.tailf3701e.ts.net`
 - Runner: **9081** (`RUNNER_PORT`)
 - `MDT_CONTROL_PLANE_URL=http://127.0.0.1:9080`
 
@@ -72,7 +74,7 @@ tail -f ~/dev/work-midnalabs/myDevToDos/logs/com.mydevtodos.control-plane.log
 2. Set `MDT_RUNNER_STUB=0`, `GITHUB_OWNER`, `GITHUB_REPO`, and either `GITHUB_TOKEN` or `GITHUB_APP_*` (see `docs/github-app.md`).
 3. Add `ANTHROPIC_API_KEY` to `.env` if Claude adapter should call the API.
 4. Restart LaunchAgents; ensure Funnel is running.
-5. Open **https://hammer.tailf3701e.ts.net** and follow the [live dry run checklist](../../docs/PH1-gate-experiment-checklist.md#suggested-live-dry-run).
+5. Open **https://hammer-1.tailf3701e.ts.net** and follow the [live dry run checklist](../../docs/PH1-gate-experiment-checklist.md#suggested-live-dry-run).
 
 ## SSH deploy access
 
@@ -88,7 +90,7 @@ From WSL/Maya, print the line to paste on Hammer:
 
 - Tailnet admin must allow [Funnel](https://tailscale.com/kb/1222/tailscale-funnel/) for your identity (ACL / node policy).
 - On Hammer: `tailscale funnel status` and `tail -20 logs/com.mydevtodos.funnel.err.log`.
-- **Public** reachability (GitHub needs this): `curl -fsS https://hammer.tailf3701e.ts.net/health` from a host without the Tailscale client. Tailnet-only checks are not enough for GitHub callbacks.
+- **Public** reachability (GitHub needs this): `curl -fsS https://hammer-1.tailf3701e.ts.net/health` from a host without the Tailscale client. Tailnet-only checks are not enough for GitHub callbacks.
 
 ## Security
 

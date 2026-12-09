@@ -77,7 +77,7 @@ npm run build
 mkdir -p "$DEST/data" "$DEST/logs"
 if [ ! -f "$DEST/.env" ]; then
   TOKEN="$(openssl rand -hex 16)"
-  cat >"$DEST/.env" <<ENV
+  (umask 077; cat >"$DEST/.env") <<ENV
 # Default 9080/9081 — Hammer often uses 8080 (python) and 8081 (llama-server)
 PORT=9080
 SQLITE_PATH=$DEST/data/mydevtodos.sqlite
@@ -90,12 +90,14 @@ MDT_RUNNER_NAME=hammer-runner
 MDT_RUNNER_ROLE=implementer
 MDT_REPO_ROOT=$DEST
 MDT_RUNNER_STUB=1
-MDT_PUBLIC_URL=https://hammer.tailf3701e.ts.net
+MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net
 GITHUB_OWNER=mrlfarano
 GITHUB_REPO=myDevToDos
 ENV
   echo "Wrote $DEST/.env (saved MDT_RUNNER_SETUP_TOKEN there)"
 fi
+# .env holds the runner setup token and the App private key: readable by the owner only.
+chmod 600 "$DEST/.env"
 # shellcheck disable=SC1091
 set -a && source "$DEST/.env" && set +a
 LAUNCH_DIR="$HOME/Library/LaunchAgents"
@@ -163,7 +165,7 @@ curl -fsS "http://127.0.0.1:${CP_PORT}/health"
 echo ""
 curl -fsS "http://127.0.0.1:${RN_PORT}/health"
 echo ""
-PUBLIC="${MDT_PUBLIC_URL:-https://hammer.tailf3701e.ts.net}"
+PUBLIC="${MDT_PUBLIC_URL:-https://hammer-1.tailf3701e.ts.net}"
 echo "UI (Tailscale Funnel): ${PUBLIC}/  (LaunchAgent com.mydevtodos.funnel)"
 echo "LAN: http://192.168.50.3:${CP_PORT}"
 REMOTE
