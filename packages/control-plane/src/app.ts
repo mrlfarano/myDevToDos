@@ -349,6 +349,14 @@ export function buildApp(options: AppOptions): FastifyInstance {
     };
   }>("/api/v1/gates/ci", async (request, reply) => {
     if (!(await requireOperator(request, reply))) return reply;
+    // With a GitHub App configured the control plane reads check runs itself.
+    // Evidence that can be read from GitHub is never taken from a caller.
+    if (readGitHubAppConfigFromEnv()) {
+      return reply.status(409).send({
+        error: "ci_ingest_disabled",
+        message: "CI status is read from GitHub through the GitHub App.",
+      });
+    }
     refreshCiCacheFromChecks(
       storage,
       request.body.workItemId,

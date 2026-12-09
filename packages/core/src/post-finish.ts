@@ -1,4 +1,4 @@
-import type { Storage } from "@mydevtodos/storage";
+import { appendEvent, type Storage } from "@mydevtodos/storage";
 import { canLeaveVerify, getReviewerVerdict, recordCiStatus } from "./gates.js";
 import {
   evaluateCiChecks,
@@ -12,6 +12,7 @@ import {
   readGitHubAppConfigFromEnv,
 } from "./github-app.js";
 import { publishGateCheck } from "./github-check.js";
+import { redactSecrets } from "./redact-secrets.js";
 
 async function githubToken(): Promise<string | null> {
   const app = readGitHubAppConfigFromEnv();
@@ -48,7 +49,18 @@ export async function syncCiForWorkItem(storage: Storage, workItemId: string): P
   if (!owner || !repo || !pr?.headSha) return;
   const token = await githubToken();
   if (!token) return;
-  const checks = await listCommitCheckRuns({ owner, repo, ref: pr.headSha, token });
+  let checks;
+  try {
+    checks = await listCommitCheckRuns({ owner, repo, ref: pr.headSha, token });
+  } catch (error) {
+    // A failed read must neither block the caller (the verdict is already stored)
+    // nor replace the cached CI status. The next sync or run completion retries.
+    appendEvent(storage, workItemId, "ci.sync_failed", {
+      headSha: pr.headSha,
+      message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 500),
+    });
+    return;
+  }
   refreshCiCacheFromChecks(storage, workItemId, pr.headSha, checks);
   await publishGateCheck({
     owner,

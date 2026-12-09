@@ -754,6 +754,49 @@ roles:
     );
   });
 
+  it("stops taking CI evidence from a caller once the GitHub App is configured", async () => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      `
+version: 0
+stages:
+  - name: Verify
+    kind: mixed
+    role: reviewer
+roles:
+  reviewer:
+    runtime: claude-code
+`,
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    process.env.GITHUB_APP_ID = "123";
+    process.env.GITHUB_APP_PRIVATE_KEY = "not-a-key";
+    process.env.GITHUB_APP_INSTALLATION_ID = "456";
+    try {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/gates/ci",
+        headers: OPERATOR,
+        payload: {
+          workItemId: "github:91",
+          headSha: "head91abc",
+          checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+        },
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toBe("ci_ingest_disabled");
+      const cached = storage.db
+        .prepare(`SELECT COUNT(*) AS n FROM gate_ci_cache WHERE work_item_id = 'github:91'`)
+        .get() as { n: number };
+      expect(cached.n).toBe(0);
+    } finally {
+      delete process.env.GITHUB_APP_ID;
+      delete process.env.GITHUB_APP_PRIVATE_KEY;
+      delete process.env.GITHUB_APP_INSTALLATION_ID;
+    }
+  });
+
   it("records a manifest setup state and rejects weak values", async () => {
     const storage = openStorage(":memory:");
     app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });

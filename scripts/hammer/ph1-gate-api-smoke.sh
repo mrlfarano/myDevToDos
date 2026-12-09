@@ -3,16 +3,24 @@
 # Sources the deploy .env on the host (setup tokens, PORT) and runs the remote smoke there.
 set -euo pipefail
 HOST="${MDT_DEPLOY_HOST:-hammer}"
-ROOT="$HOME/dev/work-midnalabs/myDevToDos"
+# The checkout on the host is $HOME/dev/work-midnalabs/myDevToDos (see the remote block).
 
-ssh "$HOST" "bash -lc 'bash -s'" <<REMOTE
+ssh "$HOST" "bash -lc 'bash -s'" <<'REMOTE'
 set -euo pipefail
+ROOT="$HOME/dev/work-midnalabs/myDevToDos"
 cd "$ROOT"
 set -a
 # shellcheck disable=SC1091
 source "$ROOT/.env"
 set +a
-: "\${MDT_RUNNER_SETUP_TOKEN:?MDT_RUNNER_SETUP_TOKEN missing in \$ROOT/.env}"
-: "\${MDT_REVIEWER_SETUP_TOKEN:?MDT_REVIEWER_SETUP_TOKEN missing in \$ROOT/.env}"
-MDT_CONTROL_PLANE_URL="http://127.0.0.1:\${PORT:-9080}" bash scripts/ph1-gate-api-smoke-remote.sh
+: "${MDT_RUNNER_SETUP_TOKEN:?MDT_RUNNER_SETUP_TOKEN missing in $ROOT/.env}"
+: "${MDT_REVIEWER_SETUP_TOKEN:?MDT_REVIEWER_SETUP_TOKEN missing in $ROOT/.env}"
+export PATH="/opt/homebrew/opt/node@24/bin:$PATH"
+# With a GitHub App configured, the control plane reads CI from GitHub itself,
+# so the smoke uses the deployed commit and waits for its CI to conclude.
+if [ -n "${GITHUB_APP_ID:-}" ]; then
+  export MDT_SMOKE_LIVE_CI=1
+fi
+export MDT_REPO_ROOT="${MDT_REPO_ROOT:-$ROOT}"
+MDT_CONTROL_PLANE_URL="http://127.0.0.1:${PORT:-9080}" bash scripts/ph1-gate-api-smoke-remote.sh
 REMOTE
