@@ -49,7 +49,7 @@ export async function syncCiForWorkItem(storage: Storage, workItemId: string): P
   if (!owner || !repo || !pr?.headSha) return;
   const token = await githubToken();
   if (!token) return;
-  let checks;
+  let checks: Awaited<ReturnType<typeof listCommitCheckRuns>>;
   try {
     checks = await listCommitCheckRuns({ owner, repo, ref: pr.headSha, token });
   } catch (error) {
