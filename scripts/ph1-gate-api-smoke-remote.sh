@@ -39,6 +39,12 @@ PR_NUMBER=900
 PR_URL="https://github.com/example/pull/900"
 PR_BRANCH="mdt/smoke"
 if [ "$LIVE_CI" = "1" ]; then
+  # gh is looked up in the places a non-interactive shell does not always have.
+  command -v gh >/dev/null 2>&1 || PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+  command -v gh >/dev/null 2>&1 || {
+    echo "MDT_SMOKE_LIVE_CI=1 needs the GitHub CLI (gh), signed in to the repository's account." >&2
+    exit 2
+  }
   # gh talks to the served repository when the control plane's variables are at hand,
   # otherwise to the repository of the working directory.
   gh_repo=()
