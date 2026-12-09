@@ -4,9 +4,9 @@
 # GitHub App check answers for the operator.
 #
 # Needs:   MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN, MDT_REVIEWER_SETUP_TOKEN
+# Optional: MDT_SMOKE_LIVE_CI=1 (see ph1-gate-api-smoke-remote.sh), MDT_SMOKE_CI_WAIT.
 # The GitHub App check expects 503 without an App and 200 with one, as the control
 # plane reports it through the gate smoke.
-#   MDT_SMOKE_LIVE_CI=1 (see ph1-gate-api-smoke-remote.sh), MDT_SMOKE_CI_WAIT
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
