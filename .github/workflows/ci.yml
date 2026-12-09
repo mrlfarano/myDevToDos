@@ -9,6 +9,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Reading the repository and its check runs is all this workflow needs.
+permissions:
+  contents: read
+  checks: read
+
+# Actions are pinned to the commit of the release named in the comment. A tag can
+# be moved; a commit cannot. Dependabot (.github/dependabot.yml) proposes updates.
 jobs:
   verify:
     name: verify
@@ -17,11 +24,11 @@ jobs:
       matrix:
         node: ["22", "24"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm

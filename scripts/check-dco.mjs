@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Checks that every commit in a pull request carries a Signed-off-by line that matches its author.
 // Usage: BASE_SHA=<base> HEAD_SHA=<head> node scripts/check-dco.mjs
-// Merge commits are exempt. Exit code 1 lists the commits that fail and how to fix them.
+// Merge commits are exempt, and so are commits by dependabot[bot]: Dependabot cannot
+// sign off, and its pull requests are reviewed like any other.
+// Exit code 1 lists the commits that fail and how to fix them.
 import { execFileSync } from "node:child_process";
 
 const env = process.env;
@@ -28,6 +30,7 @@ const failures = [];
 for (const chunk of commits) {
   const [hash, parents, name, email, body = ""] = chunk.split(field);
   if (parents.trim().split(/\s+/).filter(Boolean).length > 1) continue; // merge commit
+  if (name === "dependabot[bot]") continue; // automated dependency update
   const pattern = /^Signed-off-by:[ \t]*(.+)[ \t]*<([^<>]+)>[ \t]*$/gim;
   const signers = [...body.matchAll(pattern)].map((m) => [m[1].trim(), m[2].trim().toLowerCase()]);
   const ok = signers.some(
