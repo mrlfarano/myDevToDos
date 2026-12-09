@@ -419,15 +419,25 @@ export function buildApp(options: AppOptions): FastifyInstance {
     // A runner gets an installation token only while it is executing a run, never for
     // merely being registered, and the token is narrowed to what that run needs: a
     // reviewer reads, an implementer writes branches and pull requests. A run whose
-    // lease ran out is no run of this runner's, before the next sweep marks it.
+    // lease ran out is no run of this runner's, before the next sweep marks it. A run
+    // from before leases were recorded has no deadline of its own: it counts while
+    // its runner is alive (not revoked, seen within the lease time), as the sweep
+    // judges it.
+    const now = new Date();
     const active = storage.db
       .prepare(
-        `SELECT role FROM runs
-         WHERE runner_id = ? AND status = 'running'
-           AND (lease_expires_at IS NULL OR lease_expires_at > ?)
-         ORDER BY updated_at DESC LIMIT 1`,
+        `SELECT r.role FROM runs r
+         JOIN runners ru ON ru.id = r.runner_id
+         WHERE r.runner_id = ? AND r.status = 'running'
+           AND (r.lease_expires_at > ?
+                OR (r.lease_expires_at IS NULL AND ru.revoked = 0 AND ru.last_seen_at > ?))
+         ORDER BY r.updated_at DESC LIMIT 1`,
       )
-      .get(runner.id, new Date().toISOString()) as { role: string | null } | undefined;
+      .get(
+        runner.id,
+        now.toISOString(),
+        new Date(now.getTime() - resolveRunnerLeaseMs()).toISOString(),
+      ) as { role: string | null } | undefined;
     if (!active) {
       return reply.status(403).send({ error: "no_active_run" });
     }

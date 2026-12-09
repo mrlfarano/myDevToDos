@@ -376,9 +376,16 @@ roles:
     const live = await ask();
     expect(live.statusCode).toBe(503);
     expect((live.json() as { error: string }).error).toBe("github_app_not_configured");
-    // A run claimed before leases existed keeps the old rule.
+    // A run claimed before leases existed keeps the old rule: it counts while its
+    // runner is alive, and stops counting when the runner falls silent.
     setLease(null);
     expect((await ask()).statusCode).toBe(503);
+    storage.db
+      .prepare("UPDATE runners SET last_seen_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 10 * 60_000).toISOString(), runnerId);
+    const silent = await ask();
+    expect(silent.statusCode).toBe(403);
+    expect((silent.json() as { error: string }).error).toBe("no_active_run");
   });
 
   it("lists and revokes runners with the operator token only", async () => {

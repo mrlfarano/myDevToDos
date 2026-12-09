@@ -1,5 +1,6 @@
 import type { Storage } from "@mydevtodos/storage";
 import { appendEvent } from "@mydevtodos/storage";
+import { configuredRequiredCiChecks } from "./ci-config.js";
 import { sha256 } from "./ids.js";
 import { stageKeyFromLabel } from "./labels.js";
 
@@ -89,12 +90,27 @@ export function canLeaveVerify(
   const authorization = options.authorization ?? getAuthorizationState(storage, workItemId);
   if (!authorization.valid) missing.push("authorization");
   const ci = storage.db
-    .prepare(`SELECT status, updated_at FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`)
-    .get(workItemId, headSha ?? "") as { status: string; updated_at: string | null } | undefined;
+    .prepare(
+      `SELECT status, updated_at, required_checks_json FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`,
+    )
+    .get(workItemId, headSha ?? "") as
+    | {
+        status: string;
+        updated_at: string | null;
+        required_checks_json: string | null;
+      }
+    | undefined;
   // A success counts only while it is current: with a GitHub App the control plane
   // re-reads CI for every gate item on every pass, so a success nobody refreshed is
-  // evidence of a read that stopped, not of the head as it is now.
-  if (ci?.status !== "success" || !ciEvidenceCurrent(ci.updated_at)) missing.push("ci_success");
+  // evidence of a read that stopped, not of the head as it is now. And it counts only
+  // under the checks required now: a success earned before the list was set or
+  // changed says nothing about the checks required since.
+  const required = configuredRequiredCiChecks();
+  const underRequiredChecks =
+    required !== null && ci?.required_checks_json === JSON.stringify(required);
+  if (ci?.status !== "success" || !underRequiredChecks || !ciEvidenceCurrent(ci.updated_at)) {
+    missing.push("ci_success");
+  }
   if (missing.length > 0) {
     return { allowed: false, reason: "gate_blocked", missing };
   }
@@ -164,14 +180,17 @@ export function recordCiStatus(
   workItemId: string,
   headSha: string,
   status: "success" | "pending" | "failure" | "unknown",
+  // The required checks this status was judged under: a success counts only while
+  // the same names are required.
+  requiredChecks: string[] | null = configuredRequiredCiChecks(),
 ): void {
   storage.db
     .prepare(
-      `INSERT INTO gate_ci_cache (work_item_id, head_sha, status, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(work_item_id, head_sha) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at`,
+      `INSERT INTO gate_ci_cache (work_item_id, head_sha, status, required_checks_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(work_item_id, head_sha) DO UPDATE SET status = excluded.status, required_checks_json = excluded.required_checks_json, updated_at = excluded.updated_at`,
     )
-    .run(workItemId, headSha, status, new Date().toISOString());
+    .run(workItemId, headSha, status, JSON.stringify(requiredChecks), new Date().toISOString());
 }
 export type ReviewerVerdict = {
   verdict: "pass" | "fail";

@@ -1,6 +1,6 @@
 import { type PipelineV0, parsePipelineYaml } from "@mydevtodos/pipeline";
 import { openStorage } from "@mydevtodos/storage";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { canLeaveVerify, getReviewerVerdict, recordCiStatus, recordVerdict } from "./gates.js";
 import {
   evaluateCiChecks,
@@ -56,6 +56,14 @@ function reviewerRun(
     .run(id, workItemId, `${id}:entry`, status, item.head, item.criteria);
   return id;
 }
+
+// Gate tests name one required check unless a test sets its own list.
+beforeEach(() => {
+  process.env.MDT_REQUIRED_CI_CHECKS = "ci";
+});
+afterEach(() => {
+  delete process.env.MDT_REQUIRED_CI_CHECKS;
+});
 
 describe("verify gate", () => {
   it("refuses review without ci and verdict", () => {
@@ -145,6 +153,7 @@ describe("verify gate", () => {
   });
 
   it("counts a failed check as failure even when another required check passed", () => {
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify (22),verify (24)";
     const storage = openStorage(":memory:");
     const id = "github:3";
     storage.db
@@ -273,6 +282,53 @@ describe("verify gate", () => {
       observedAt: "2026-12-08T12:05:00.000Z",
     });
     expect(allowed.action).toBe("review_entered");
+    storage.db.close();
+  });
+
+  it("counts a CI success only under the checks required now", () => {
+    // A restart with a different list, or no list, makes every earlier success a
+    // statement about other checks: it stops counting until a read under the
+    // current list confirms it.
+    const storage = openStorage(":memory:");
+    const id = "github:22";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '22', 't', 'criteria', ?, 'verify', ?, 0, datetime('now'))`,
+      )
+      .run(id, criteriaDigest("x", "criteria"), criteriaDigest("x", "criteria"));
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'u', 'abc22ab', 'b', datetime('now'))`,
+      )
+      .run(id);
+    recordVerdict(
+      storage,
+      id,
+      "abc22ab",
+      "reviewer",
+      "pass",
+      "r",
+      undefined,
+      undefined,
+      reviewerRun(storage, id),
+    );
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify (22)";
+    recordCiStatus(storage, id, "abc22ab", "success");
+    expect(canLeaveVerify(storage, id).allowed).toBe(true);
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify (22),verify (24)";
+    expect(canLeaveVerify(storage, id)).toMatchObject({
+      allowed: false,
+      missing: ["ci_success"],
+    });
+    recordCiStatus(storage, id, "abc22ab", "success");
+    expect(canLeaveVerify(storage, id).allowed).toBe(true);
+    delete process.env.MDT_REQUIRED_CI_CHECKS;
+    expect(canLeaveVerify(storage, id)).toMatchObject({
+      allowed: false,
+      missing: ["ci_success"],
+    });
     storage.db.close();
   });
 
@@ -427,6 +483,8 @@ describe("verify gate", () => {
 
 describe("isRequiredCiCheckName", () => {
   it("matches bare and matrix GitHub Actions job names", () => {
+    // The built-in rule applies only while no list is configured.
+    delete process.env.MDT_REQUIRED_CI_CHECKS;
     expect(isRequiredCiCheckName("verify")).toBe(true);
     expect(isRequiredCiCheckName("verify (22)")).toBe(true);
     expect(isRequiredCiCheckName("deploy")).toBe(false);

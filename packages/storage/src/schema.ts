@@ -162,4 +162,9 @@ ALTER TABLE gate_check_runs ADD COLUMN detail TEXT;
 -- judged against this assignment, never against a digest the caller chooses.
 ALTER TABLE runs ADD COLUMN criteria_sha256 TEXT;
 `,
+  `
+-- The required CI checks a cached status was judged under. A success counts at the
+-- gate only while the same checks are required.
+ALTER TABLE gate_ci_cache ADD COLUMN required_checks_json TEXT;
+`,
 ];

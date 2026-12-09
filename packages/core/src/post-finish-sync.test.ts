@@ -127,15 +127,19 @@ describe("syncCiForWorkItem", () => {
     mint.error = new Error("installation token failed: HTTP 422");
 
     await expect(syncCiForWorkItem(storage, id)).resolves.toBeUndefined();
+    const readEvents = () =>
+      storage.db
+        .prepare(
+          `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,
+        )
+        .all(id) as { payload: string }[];
+    expect(readEvents()).toHaveLength(1);
+    // The shared pass fails the same way and says so once more, as a different read.
     await expect(resyncGateItems(storage)).resolves.toBe(0);
 
     expect(calls).toHaveLength(0);
-    const events = storage.db
-      .prepare(
-        `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,
-      )
-      .all(id) as { payload: string }[];
-    expect(events).toHaveLength(1);
+    const events = readEvents();
+    expect(events).toHaveLength(2);
     expect(JSON.parse(events[0]?.payload ?? "{}").message).toBe(
       "installation token: installation token failed: HTTP 422",
     );
@@ -403,6 +407,33 @@ describe("syncCiForWorkItem", () => {
     storage.db.close();
   });
 
+  it("fails CI on the Actions suite that finished badly, while another is still running", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:99";
+    seedItem(storage, id, "verify");
+    seedPr(storage, id, PR_URL, "head99abc");
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify";
+    routeFetch((url) => {
+      if (url.includes("/pulls/4")) return prRead("head99abc");
+      if (url.includes("/check-runs")) {
+        return {
+          check_runs: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+        };
+      }
+      return {
+        check_suites: [
+          { id: 1, status: "in_progress", conclusion: null, app: { slug: "github-actions" } },
+          { id: 2, status: "completed", conclusion: "failure", app: { slug: "github-actions" } },
+        ],
+      };
+    });
+
+    await syncCiForWorkItem(storage, id);
+
+    expect(cacheStatus(storage, id, "head99abc")).toBe("failure");
+    storage.db.close();
+  });
+
   it("ignores suites that are not GitHub Actions, such as the gate's own check run", async () => {
     const storage = openStorage(":memory:");
     const id = "github:97";
@@ -552,14 +583,18 @@ describe("syncCiForWorkItem", () => {
     const storage = openStorage(":memory:");
     seedItem(storage, "github:81", "verify");
     seedItem(storage, "github:82", "review");
+    seedItem(storage, "github:83", "verify");
     seedPr(storage, "github:81", PR_URL, "head81abc");
     seedPr(storage, "github:82", "https://github.com/org/repo/pull/5", "head82abc", 5);
+    seedPr(storage, "github:83", "https://github.com/org/repo/pull/6", "head83abc", 6);
     for (const [id, head] of [
       ["github:81", "head81abc"],
+      ["github:81", "head81old"],
       ["github:82", "head82abc"],
     ] as const) {
       recordCiStatus(storage, id, head, "success");
     }
+    recordCiStatus(storage, "github:83", "head83abc", "pending");
     // The App is configured, so the pass mints one shared token before any item.
     process.env.GITHUB_APP_ID = "123";
     process.env.GITHUB_APP_PRIVATE_KEY = "not-a-key";
@@ -572,8 +607,15 @@ describe("syncCiForWorkItem", () => {
 
     expect(calls).toHaveLength(0);
     expect(cacheStatus(storage, "github:81", "head81abc")).toBe("unknown");
+    expect(cacheStatus(storage, "github:81", "head81old")).toBe("unknown");
     expect(cacheStatus(storage, "github:82", "head82abc")).toBe("unknown");
-    for (const id of ["github:81", "github:82"]) {
+    expect(cacheStatus(storage, "github:83", "head83abc")).toBe("pending");
+    // One event per tracked item, whether it had one green head, two, or none.
+    const total = storage.db
+      .prepare("SELECT COUNT(*) AS n FROM event_ledger WHERE event_type = 'ci.sync_failed'")
+      .get() as { n: number };
+    expect(total.n).toBe(3);
+    for (const id of ["github:81", "github:82", "github:83"]) {
       const events = storage.db
         .prepare(
           `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,

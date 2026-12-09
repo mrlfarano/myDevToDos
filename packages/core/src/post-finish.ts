@@ -84,6 +84,16 @@ function syncFailure(storage: Storage, workItemId: string, headSha: string, erro
       `UPDATE gate_ci_cache SET status = 'unknown', updated_at = ? WHERE work_item_id = ? AND head_sha = ? AND status = 'success'`,
     )
     .run(new Date().toISOString(), workItemId, headSha);
+  recordSyncFailure(storage, workItemId, headSha, error);
+}
+
+/** The event of a failed read, for one item; the caller has handled the cache. */
+function recordSyncFailure(
+  storage: Storage,
+  workItemId: string,
+  headSha: string | null,
+  error: unknown,
+): void {
   appendEvent(storage, workItemId, "ci.sync_failed", {
     headSha,
     message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 500),
@@ -274,7 +284,11 @@ async function readCiForWorkItem(
       const actions = githubActionsSuites(suites);
       suitesCompleted =
         actions.length > 0 && actions.every((suite) => suite.status === "completed");
-      suitesFailed = suitesCompleted && actions.some((suite) => suite.conclusion !== "success");
+      // A suite that finished without success is a failure already, whatever the
+      // others are still doing.
+      suitesFailed = actions.some(
+        (suite) => suite.status === "completed" && suite.conclusion !== "success",
+      );
     }
   } catch (error) {
     syncFailure(storage, workItemId, headSha, error);
@@ -299,16 +313,6 @@ async function readCiForWorkItem(
 /** Gate checks are published only for pull requests of the repository being served. */
 export function pullRequestInRepo(pr: { url: string }, owner: string, repo: string): boolean {
   return pullRequestNumberOf(pr.url, owner, repo) !== null;
-}
-/** Cached CI successes of the items the gate tracks. */
-function cachedGateSuccesses(storage: Storage): { work_item_id: string; head_sha: string }[] {
-  return storage.db
-    .prepare(
-      `SELECT c.work_item_id, c.head_sha FROM gate_ci_cache c
-       JOIN work_items w ON w.id = c.work_item_id
-       WHERE c.status = 'success' AND lower(w.stage_key) IN ('verify', 'review') AND w.archived = 0`,
-    )
-    .all() as { work_item_id: string; head_sha: string }[];
 }
 /** Items the gate still speaks about: waiting in Verify, or in Review where a new push sends them back. */
 export function listGateWorkItemIds(storage: Storage): string[] {
@@ -336,10 +340,16 @@ export async function resyncGateItems(
   const repo = process.env.GITHUB_REPO;
   if (!owner || !repo) return 0;
   // Nothing can be read this pass. A success nobody can confirm now stops counting
-  // until a read confirms it again, and every item gets the event that says why.
+  // until a read confirms it again, and every tracked item gets one event that says
+  // why, whatever it had cached (two green heads are still one item with one problem).
   const unconfirmed = (reason: string): number => {
-    for (const row of cachedGateSuccesses(storage)) {
-      syncFailure(storage, row.work_item_id, row.head_sha, reason);
+    const demote = storage.db.prepare(
+      `UPDATE gate_ci_cache SET status = 'unknown', updated_at = ? WHERE work_item_id = ? AND status = 'success'`,
+    );
+    const now = new Date().toISOString();
+    for (const workItemId of listGateWorkItemIds(storage)) {
+      demote.run(now, workItemId);
+      recordSyncFailure(storage, workItemId, null, reason);
     }
     return 0;
   };

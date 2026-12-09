@@ -1,6 +1,6 @@
 import { openStorage } from "@mydevtodos/storage";
 import { describe, expect, it } from "vitest";
-import { canLeaveVerify, getReviewerVerdict } from "./gates.js";
+import { canLeaveVerify, getReviewerVerdict, recordCiStatus } from "./gates.js";
 import { getPullRequest } from "./github.js";
 import { gateConclusion } from "./post-finish.js";
 import { claimNextRun, registerRunner } from "./runners.js";
@@ -73,14 +73,15 @@ describe("reviewer verdict from a run result", () => {
     expect(getReviewerVerdict(storage, id, "sha8bc0000")?.verdict).toBe("pass");
     expect(gateConclusion(storage, id)).toBe("pending");
     storage.db.prepare(`DELETE FROM gate_ci_cache WHERE work_item_id = ?`).run(id);
-    storage.db
-      .prepare(
-        `INSERT INTO gate_ci_cache (work_item_id, head_sha, status, updated_at)
-         VALUES (?, 'sha8bc0000', 'success', datetime('now'))`,
-      )
-      .run(id);
-    expect(gateConclusion(storage, id)).toBe("success");
-    expect(canLeaveVerify(storage, id).allowed).toBe(true);
+    // A success counts under the checks required at the moment of the question.
+    process.env.MDT_REQUIRED_CI_CHECKS = "verify";
+    try {
+      recordCiStatus(storage, id, "sha8bc0000", "success");
+      expect(gateConclusion(storage, id)).toBe("success");
+      expect(canLeaveVerify(storage, id).allowed).toBe(true);
+    } finally {
+      delete process.env.MDT_REQUIRED_CI_CHECKS;
+    }
     storage.db.close();
   });
 
