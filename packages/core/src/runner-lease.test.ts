@@ -10,6 +10,7 @@ import {
   DEFAULT_RUNNER_LEASE_MS,
   expireLostRuns,
   registerRunner,
+  renewRunLease,
   resolveRunnerLeaseMs,
 } from "./runners.js";
 import { tokenMatches } from "./tokens.js";
@@ -59,8 +60,16 @@ describe("runner lease", () => {
     storage.db
       .prepare(`UPDATE runners SET last_seen_at = ? WHERE id = ?`)
       .run(new Date(now - DEFAULT_RUNNER_LEASE_MS - 60_000).toISOString(), gone.id);
-
-    const lostRunIds = expireLostRuns(storage, DEFAULT_RUNNER_LEASE_MS, now);
+    // Each run carries its own lease, renewed by its runner's heartbeat. The live runner
+    // renews; the one that stopped does not, and its run's lease ends.
+    expect(
+      renewRunLease(storage, live.runId, alive.id, DEFAULT_RUNNER_LEASE_MS, now + 60_000),
+    ).toBe(true);
+    const lostRunIds = expireLostRuns(
+      storage,
+      DEFAULT_RUNNER_LEASE_MS,
+      now + DEFAULT_RUNNER_LEASE_MS + 60_000,
+    );
 
     expect(lostRunIds).toEqual([lost.runId]);
     const rows = storage.db
@@ -71,7 +80,7 @@ describe("runner lease", () => {
       blocked_reason: string | null;
     }[];
     expect(rows).toEqual([
-      { id: lost.runId, status: "failed", blocked_reason: "runner_lost" },
+      { id: lost.runId, status: "failed", blocked_reason: "lease_expired" },
       { id: live.runId, status: "running", blocked_reason: null },
     ]);
     const lostEvents = storage.db
@@ -80,9 +89,76 @@ describe("runner lease", () => {
     expect(lostEvents).toHaveLength(1);
     expect(JSON.parse(lostEvents[0]?.payload ?? "{}")).toMatchObject({
       runId: lost.runId,
-      reason: "runner_lost",
+      reason: "lease_expired",
     });
-    expect(expireLostRuns(storage, DEFAULT_RUNNER_LEASE_MS, now)).toEqual([]);
+    // A run claimed before per-run leases existed has no lease: its runner's last
+    // heartbeat stands in for one.
+    storage.db.prepare(`UPDATE runs SET lease_expires_at = NULL WHERE id = ?`).run(live.runId);
+    storage.db
+      .prepare(`UPDATE runners SET last_seen_at = ? WHERE id = ?`)
+      .run(new Date(now - DEFAULT_RUNNER_LEASE_MS - 60_000).toISOString(), alive.id);
+    expect(expireLostRuns(storage, DEFAULT_RUNNER_LEASE_MS, now)).toEqual([live.runId]);
+    expect(
+      (
+        storage.db.prepare(`SELECT blocked_reason FROM runs WHERE id = ?`).get(live.runId) as {
+          blocked_reason: string | null;
+        }
+      ).blocked_reason,
+    ).toBe("runner_lost");
+    storage.db.close();
+  });
+
+  it("claims only the requested item's run, and fails a run whose item left the stage", () => {
+    const storage = openStorage(":memory:");
+    const wanted = seedQueuedRun(storage, "31");
+    const other = seedQueuedRun(storage, "32");
+    const left = seedQueuedRun(storage, "33");
+    storage.db.prepare(`UPDATE work_items SET stage_key = 'verify' WHERE id = ?`).run(left.itemId);
+    const runner = registerRunner(storage, "one", "one-token", "implementer");
+
+    const assignment = claimNextRun(storage, runner.id, { workItemId: wanted.itemId });
+
+    expect(assignment?.runId).toBe(wanted.runId);
+    expect(assignment?.criteriaSha256).toBe("x");
+    expect(assignment?.candidate).toBeNull();
+    // Nothing else was claimed: the other items keep their queued runs.
+    const statuses = storage.db
+      .prepare(`SELECT id, status FROM runs WHERE id IN (?, ?) ORDER BY id`)
+      .all(other.runId, left.runId) as { id: string; status: string }[];
+    expect(statuses).toEqual([
+      { id: other.runId, status: "queued" },
+      { id: left.runId, status: "queued" },
+    ]);
+
+    // An unrestricted claim takes the next valid run and, on a later pass, retires the
+    // run whose item is no longer in its stage.
+    const second = registerRunner(storage, "two", "two-token", "implementer");
+    expect(claimNextRun(storage, second.id)?.runId).toBe(other.runId);
+    expect(claimNextRun(storage, second.id)).toBeNull();
+    const stale = storage.db
+      .prepare(`SELECT status, blocked_reason FROM runs WHERE id = ?`)
+      .get(left.runId) as { status: string; blocked_reason: string | null };
+    expect(stale).toEqual({ status: "failed", blocked_reason: "item_left_stage" });
+    storage.db.close();
+  });
+
+  it("renews a run's lease only for the runner that owns it", () => {
+    const storage = openStorage(":memory:");
+    const seeded = seedQueuedRun(storage, "34");
+    const runner = registerRunner(storage, "owner", "owner-token", "implementer");
+    claimNextRun(storage, runner.id);
+    const stranger = registerRunner(storage, "stranger", "stranger-token", "implementer");
+    const now = Date.now();
+
+    expect(renewRunLease(storage, seeded.runId, stranger.id, 60_000, now)).toBe(false);
+    expect(renewRunLease(storage, seeded.runId, runner.id, 60_000, now)).toBe(true);
+
+    const row = storage.db
+      .prepare(`SELECT lease_expires_at FROM runs WHERE id = ?`)
+      .get(seeded.runId) as {
+      lease_expires_at: string;
+    };
+    expect(row.lease_expires_at).toBe(new Date(now + 60_000).toISOString());
     storage.db.close();
   });
 });

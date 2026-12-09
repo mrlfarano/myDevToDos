@@ -1,5 +1,5 @@
 import { appendEvent, type Storage } from "@mydevtodos/storage";
-import { recordVerdict } from "./gates.js";
+import { getAuthorizationState, recordVerdict } from "./gates.js";
 import { getPullRequest } from "./github.js";
 import { redactSecrets } from "./redact-secrets.js";
 import type { RunnerRow } from "./runners.js";
@@ -11,6 +11,8 @@ export function submitVerdict(
   commitSha: string,
   verdict: "pass" | "fail",
   details?: string,
+  /** The reviewer run the verdict was delivered for; the gate counts only those. */
+  runId: string | null = null,
 ): VerdictSubmitResult {
   if (runner.runnerRole !== "reviewer") {
     return { ok: false, error: "reviewer_credential_required" };
@@ -28,6 +30,8 @@ export function submitVerdict(
     verdict,
     runner.id,
     normalizeVerdictDetails(details),
+    undefined,
+    runId,
   );
   return { ok: true };
 }
@@ -44,6 +48,8 @@ export type VerdictInput = {
   verdict: "pass" | "fail";
   commitSha: string;
   details?: string;
+  /** The criteria digest the reviewer run was assigned; a verdict for older criteria is refused. */
+  criteriaSha256?: string;
 };
 /** What the control plane knows about the run a verdict arrives with. */
 export type VerdictContext = {
@@ -51,6 +57,8 @@ export type VerdictContext = {
   runStatus?: "succeeded" | "failed";
   /** The commit the reviewer run was handed out for. */
   candidateSha?: string | null;
+  /** The reviewer run the result belongs to. */
+  runId?: string | null;
 };
 export type VerdictOutcome =
   | { accepted: true; verdict: "pass" | "fail"; commitSha: string }
@@ -86,6 +94,17 @@ export function recordReviewerVerdict(
   if (context.runStatus && context.runStatus !== "succeeded") {
     return refuse("verdict_requires_successful_run");
   }
+  // A verdict is evidence for the criteria the run was assigned. When the issue changed
+  // after the assignment, the authorization on the item is stale or its digest differs,
+  // and the verdict cannot stand for the item as it is now.
+  const authorization = getAuthorizationState(storage, workItemId);
+  if (
+    authorization.criteriaSha256 === null ||
+    authorization.stale ||
+    (input.criteriaSha256 && input.criteriaSha256 !== authorization.criteriaSha256)
+  ) {
+    return refuse("criteria_changed");
+  }
   const result = submitVerdict(
     storage,
     runner,
@@ -93,6 +112,7 @@ export function recordReviewerVerdict(
     commitSha,
     input.verdict,
     input.details,
+    context.runId ?? null,
   );
   if (!result.ok) return refuse(result.error);
   return { accepted: true, verdict: input.verdict, commitSha };

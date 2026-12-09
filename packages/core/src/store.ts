@@ -1,7 +1,7 @@
 import type { PipelineV0 } from "@mydevtodos/pipeline";
 import type { Storage } from "@mydevtodos/storage";
 import { appendEvent } from "@mydevtodos/storage";
-import { tryEnterStage } from "./gates.js";
+import { authorizationStateOf, tryEnterStage } from "./gates.js";
 import { newRunId, sha256, workItemId } from "./ids.js";
 import { currentStageKeyFromLabels, labelsIncludeAuthorization } from "./labels.js";
 import { findStageByKey } from "./pipeline.js";
@@ -168,9 +168,27 @@ function upsertWorkItem(
     };
   }
   const previousStage = existing?.stageKey ?? null;
+
+  // What the incoming snapshot authorizes. The gate for Review judges this state, not
+  // the stored one: an edit or a removed label that arrives with the stage change must
+  // not enter Review on yesterday's authorization.
+  let delegateBodySha = existing?.delegateBodySha256 ?? null;
+  let authorizationStale = false;
+  if (!labelsIncludeAuthorization(snapshot.labels)) {
+    delegateBodySha = null;
+  } else if (delegateBodySha === null) {
+    delegateBodySha = bodySha;
+  } else if (delegateBodySha !== bodySha) {
+    authorizationStale = true;
+  }
+  const incomingAuthorization = authorizationStateOf({
+    delegate_body_sha256: delegateBodySha,
+    authorization_stale: authorizationStale ? 1 : 0,
+  });
+
   let gateBlockedReview: string[] | null = null;
   if (stageKey && stageKey.toLowerCase() === "review" && previousStage !== stageKey) {
-    const gate = tryEnterStage(storage, id, stageKey);
+    const gate = tryEnterStage(storage, id, stageKey, { authorization: incomingAuthorization });
     if (!gate.allowed) {
       gateBlockedReview = gate.missing;
       stageKey = previousStage;
@@ -182,18 +200,6 @@ function upsertWorkItem(
     }
   }
   const stageChanged = previousStage !== stageKey;
-
-  let delegateBodySha = existing?.delegateBodySha256 ?? null;
-  let authorizationStale = false;
-  const hasAuth = labelsIncludeAuthorization(snapshot.labels);
-
-  if (!hasAuth) {
-    delegateBodySha = null;
-  } else if (delegateBodySha === null) {
-    delegateBodySha = bodySha;
-  } else if (delegateBodySha !== bodySha) {
-    authorizationStale = true;
-  }
 
   const updatedAt = nowIso();
   storage.db

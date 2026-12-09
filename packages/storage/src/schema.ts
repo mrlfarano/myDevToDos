@@ -149,4 +149,12 @@ CREATE TABLE IF NOT EXISTS gate_check_runs (
   PRIMARY KEY (work_item_id, head_sha)
 );
 `,
+  `
+-- A running run's own lease, renewed by its runner while it works, and the reviewer
+-- run a verdict came from; the gate counts a verdict only of a run that succeeded.
+ALTER TABLE runs ADD COLUMN lease_expires_at TEXT;
+ALTER TABLE verdicts ADD COLUMN run_id TEXT;
+ALTER TABLE gate_check_runs ADD COLUMN conclusion TEXT;
+ALTER TABLE gate_check_runs ADD COLUMN detail TEXT;
+`,
 ];

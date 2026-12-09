@@ -9,6 +9,13 @@ import { appendRunEvent, recordRunSegments } from "./runs.js";
 export type FinishOutcome =
   | { ok: true; duplicate: boolean }
   | { ok: false; error: "run_not_found" | "run_already_finished"; status: string | null };
+/** What the transaction decided about the result; passed to `finishRun`'s callback. */
+export type FinishResult = {
+  /** The stored status of the run; for a refused result it is not reported. */
+  status: string;
+  /** True when this delivery repeated an accepted payload and changed nothing. */
+  duplicate: boolean;
+};
 function storeRunEvents(storage: Storage, runId: string, payload: CompleteRunPayload): void {
   if (!payload.events) return;
   for (const event of payload.events) {
@@ -24,12 +31,18 @@ function storeRunEvents(storage: Storage, runId: string, payload: CompleteRunPay
  *   runner saw the answer) is answered as a duplicate and changes nothing.
  * - A different or late result, after the run was marked lost or already finished,
  *   is refused; its events are kept once as evidence and it never changes the state.
+ *
+ * `inTransaction` runs inside the same transaction once the run's state is decided:
+ * for an accepted result, and for a duplicate, so state that belongs to the result
+ * (a reviewer's verdict) is committed with it or repaired on redelivery. It is not
+ * called for a refused result. When it throws, the whole result is rolled back.
  */
 export function finishRun(
   storage: Storage,
   runId: string,
   workItemId: string,
   payload: CompleteRunPayload,
+  inTransaction?: (result: FinishResult) => void,
 ): FinishOutcome {
   const fingerprint = sha256(JSON.stringify(payload ?? null));
   const REJECTED_PREFIX = "rejected:";
@@ -50,6 +63,7 @@ export function finishRun(
       outcome = { ok: false, error: "run_not_found", status: null };
     } else if (run.status !== "running") {
       if (run.result_sha256 === fingerprint) {
+        inTransaction?.({ status: run.status, duplicate: true });
         outcome = { ok: true, duplicate: true };
       } else {
         // A late or conflicting result is refused. Its events are kept once as evidence
@@ -88,6 +102,7 @@ export function finishRun(
         });
       }
       completeRun(storage, runId, payload, fingerprint);
+      inTransaction?.({ status: payload.status, duplicate: false });
       outcome = { ok: true, duplicate: false };
     }
     storage.db.exec("COMMIT");

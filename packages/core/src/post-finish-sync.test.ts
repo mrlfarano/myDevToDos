@@ -99,9 +99,9 @@ describe("syncCiForWorkItem", () => {
     storage.db
       .prepare(
         `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
-         VALUES (?, 4, 'u', 'head77', 'b', datetime('now'))`,
+         VALUES (?, 4, ?, 'head77', 'b', datetime('now'))`,
       )
-      .run(workItemId);
+      .run(workItemId, PR_URL);
     const calls = routeFetch((url) =>
       url.includes("/check-runs")
         ? {
@@ -120,6 +120,7 @@ describe("syncCiForWorkItem", () => {
       .get(workItemId) as { status: string };
     expect(status.status).toBe("success");
     expect(calls.map((call) => call.url.split("/").slice(-1)[0])).toEqual([
+      "4",
       "check-runs?per_page=100&page=1",
       "check-suites?per_page=100&page=1",
     ]);
@@ -132,9 +133,9 @@ describe("syncCiForWorkItem", () => {
     storage.db
       .prepare(
         `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
-         VALUES (?, 5, 'u', 'head78abc', 'b', datetime('now'))`,
+         VALUES (?, 5, ?, 'head78abc', 'b', datetime('now'))`,
       )
-      .run(workItemId);
+      .run(workItemId, PR_URL.replace("/pull/4", "/pull/5"));
     refreshCiCacheFromChecks(storage, workItemId, "head78abc", [
       { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
     ]);
@@ -220,7 +221,111 @@ describe("syncCiForWorkItem", () => {
     expect(
       calls.filter((call) => call.method === "POST" && call.url.endsWith("/check-runs")),
     ).toHaveLength(1);
-    expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(1);
+    // The second sync found the same conclusion and text: no request.
+    expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(0);
+
+    // CI changes: the same check run is updated in place.
+    const later = routeFetch((url, init) => {
+      if (url.endsWith("/access_tokens")) return { token: "ghs_test", expires_at: "later" };
+      if (init?.method === "POST" && url.endsWith("/check-runs")) return { id: 4242 };
+      if (url.includes("/pulls/4")) return prRead("head86abc");
+      if (url.includes("/check-runs")) {
+        return {
+          check_runs: [{ name: "verify", conclusion: "failure", app: { slug: "github-actions" } }],
+        };
+      }
+      return SUITES_DONE;
+    });
+    await syncCiForWorkItem(storage, id);
+    const patches = later.filter((call) => call.method === "PATCH");
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toMatchObject({ conclusion: "failure" });
+    storage.db.close();
+  });
+
+  it("withholds CI evidence when the candidate pull request is closed", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:88";
+    seedItem(storage, id, "review");
+    seedPr(storage, id, PR_URL, "head88abc");
+    refreshCiCacheFromChecks(storage, id, "head88abc", [
+      { name: "verify", conclusion: "success", app: { slug: "github-actions" } },
+    ]);
+    const calls = routeFetch((url) =>
+      url.includes("/pulls/4") ? { ...prRead("head88abc"), state: "closed" } : SUITES_DONE,
+    );
+
+    await syncCiForWorkItem(storage, id);
+    await syncCiForWorkItem(storage, id);
+
+    const status = storage.db
+      .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'head88abc'`)
+      .get(id) as { status: string };
+    expect(status.status).toBe("failure");
+    expect(calls.some((call) => call.url.includes("/check-runs"))).toBe(false);
+    const events = storage.db
+      .prepare(
+        `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,
+      )
+      .all(id) as { payload: string }[];
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0]?.payload ?? "{}").message).toContain("is closed");
+    storage.db.close();
+  });
+
+  it("reads no CI evidence for a pull request link outside the served repository", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:89";
+    seedItem(storage, id, "review");
+    seedPr(storage, id, "https://github.com/someone/else/pull/1", "main1234abc");
+    const calls = routeFetch(() => SUITES_DONE);
+
+    await syncCiForWorkItem(storage, id);
+
+    expect(
+      storage.db
+        .prepare(
+          `SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'main1234abc'`,
+        )
+        .get(id),
+    ).toMatchObject({ status: "failure" });
+    expect(calls.map((call) => call.url)).toEqual([]);
+    storage.db.close();
+  });
+
+  it("fails CI when a completed GitHub Actions suite did not succeed", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:90";
+    seedItem(storage, id, "verify");
+    seedPr(storage, id, PR_URL, "head90abc");
+    // The image job failed; its check run is not one of the required names.
+    routeFetch((url) => {
+      if (url.includes("/pulls/4")) return prRead("head90abc");
+      if (url.includes("/check-runs")) {
+        return {
+          check_runs: [
+            { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+            { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
+            { name: "images", conclusion: "failure", app: { slug: "github-actions" } },
+          ],
+        };
+      }
+      return {
+        check_suites: [
+          { id: 1, status: "completed", conclusion: "failure", app: { slug: "github-actions" } },
+        ],
+      };
+    });
+
+    await syncCiForWorkItem(storage, id);
+
+    expect(
+      storage.db
+        .prepare(
+          `SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'head90abc'`,
+        )
+        .get(id),
+    ).toMatchObject({ status: "failure" });
     storage.db.close();
   });
 

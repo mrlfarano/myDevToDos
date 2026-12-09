@@ -169,9 +169,15 @@ export function resolveRunnerLeaseMs(): number {
 export function leaseCutoff(leaseMs: number, now: number = Date.now()): string {
   return new Date(now - leaseMs).toISOString();
 }
+/** When a running run's own lease ends, given the lease length in force. */
+export function leaseDeadline(leaseMs: number, now: number = Date.now()): string {
+  return new Date(now + leaseMs).toISOString();
+}
 /**
- * Fails runs still marked `running` whose runner stopped heartbeating (lease plus
- * heartbeat, T1.5). A run whose runner died would otherwise block its item forever.
+ * Fails runs still marked `running` that can no longer finish (lease plus heartbeat,
+ * T1.5). A run whose runner died would otherwise block its item forever. Each run
+ * carries its own lease, renewed by its runner while it works; a run that has none
+ * (claimed before leases existed) falls back to the liveness of its runner.
  */
 export function expireLostRuns(
   storage: Storage,
@@ -180,25 +186,56 @@ export function expireLostRuns(
 ): string[] {
   const stale = storage.db
     .prepare(
-      `SELECT r.id, r.work_item_id FROM runs r
-       JOIN runners ru ON ru.id = r.runner_id
-       WHERE r.status = 'running' AND (ru.last_seen_at < ? OR ru.revoked = 1)`,
+      `SELECT r.id, r.work_item_id,
+              CASE WHEN ru.revoked = 1 THEN 'runner_lost'
+                   WHEN r.lease_expires_at IS NOT NULL THEN 'lease_expired'
+                   ELSE 'runner_lost' END AS reason
+       FROM runs r
+       LEFT JOIN runners ru ON ru.id = r.runner_id
+       WHERE r.status = 'running' AND (
+         ru.revoked = 1
+         OR (r.lease_expires_at IS NOT NULL AND r.lease_expires_at < ?)
+         OR (r.lease_expires_at IS NULL AND (ru.last_seen_at IS NULL OR ru.last_seen_at < ?))
+       )`,
     )
-    .all(leaseCutoff(leaseMs, now)) as { id: string; work_item_id: string }[];
+    .all(new Date(now).toISOString(), leaseCutoff(leaseMs, now)) as {
+    id: string;
+    work_item_id: string;
+    reason: string;
+  }[];
+  const timestamp = new Date(now).toISOString();
   const markLost = storage.db.prepare(
-    `UPDATE runs SET status = 'failed', blocked_reason = 'runner_lost', updated_at = ?
+    `UPDATE runs SET status = 'failed', blocked_reason = ?, updated_at = ?
      WHERE id = ? AND status = 'running'`,
   );
-  const timestamp = new Date(now).toISOString();
   for (const row of stale) {
-    markLost.run(timestamp, row.id);
+    markLost.run(row.reason, timestamp, row.id);
     appendEvent(storage, row.work_item_id, "run.lost", {
       runId: row.id,
-      reason: "runner_lost",
+      reason: row.reason,
       leaseMs,
     });
   }
   return stale.map((row) => row.id);
+}
+/**
+ * Extends the lease of a running run for its runner. Only the runner that holds the
+ * run can renew it, and only while the run is still running.
+ */
+export function renewRunLease(
+  storage: Storage,
+  runId: string,
+  runnerId: string,
+  leaseMs: number = DEFAULT_RUNNER_LEASE_MS,
+  now: number = Date.now(),
+): boolean {
+  const result = storage.db
+    .prepare(
+      `UPDATE runs SET lease_expires_at = ?
+       WHERE id = ? AND runner_id = ? AND status = 'running'`,
+    )
+    .run(leaseDeadline(leaseMs, now), runId, runnerId);
+  return result.changes === 1;
 }
 /** Why a queued run may no longer be handed out; `null` when it may. */
 export type ClaimBlockReason =
@@ -207,6 +244,7 @@ export type ClaimBlockReason =
   | "authorization_revoked"
   | "authorization_stale";
 type ClaimableItem = {
+  /** The stage the work item is in now. */
   stage_key: string | null;
   delegate_body_sha256: string | null;
   authorization_stale: number;
@@ -241,33 +279,51 @@ function failAtClaim(storage: Storage, run: RunAssignment, reason: ClaimBlockRea
     });
   }
 }
+export type ClaimOptions = {
+  /** Restricts the claim to this work item; nothing else is handed out or failed. */
+  workItemId?: string;
+  /** The lease a claimed run starts with. */
+  leaseMs?: number;
+};
 /**
  * Hands out the oldest queued run that fits the runner's role. A reviewer run is
  * only handed out once the item has a candidate commit to review. A run whose item
  * lost its authorization or left its stage while waiting is failed, not handed out.
+ * A claimed run starts with its own lease, which the runner renews while it works.
  */
-export function claimNextRun(storage: Storage, runnerId: string): RunAssignment | null {
+export function claimNextRun(
+  storage: Storage,
+  runnerId: string,
+  options: ClaimOptions = {},
+): RunAssignment | null {
   const runner = getRunner(storage, runnerId);
   const runnerRole = runner?.runnerRole ?? "implementer";
   const rows = storage.db
     .prepare(
-      `SELECT r.id, r.work_item_id, r.stage_key, r.role, w.host, w.host_id, w.title, w.body,
+      `SELECT r.id, r.work_item_id, r.stage_key AS run_stage_key, r.role, w.stage_key,
+              w.host, w.host_id, w.title, w.body,
               w.delegate_body_sha256, w.authorization_stale, w.archived,
               p.head_sha, p.number, p.url, p.branch, p.base
        FROM runs r
        JOIN work_items w ON w.id = r.work_item_id
        LEFT JOIN pull_requests p ON p.work_item_id = r.work_item_id
        WHERE r.status = 'queued' AND r.runner_id IS NULL
+         ${options.workItemId ? "AND r.work_item_id = ?" : ""}
          AND (
            (? = 'reviewer' AND r.role = 'reviewer' AND p.head_sha IS NOT NULL)
            OR (? = 'implementer' AND (r.role IS NULL OR r.role = 'implementer'))
          )
        ORDER BY r.created_at ASC LIMIT 50`,
     )
-    .all(runnerRole, runnerRole) as (ClaimableItem & {
+    .all(
+      ...(options.workItemId ? [options.workItemId] : []),
+      runnerRole,
+      runnerRole,
+    ) as (ClaimableItem & {
     id: string;
     work_item_id: string;
-    stage_key: string | null;
+    /** The stage the run was queued for; `stage_key` in this row type is the item's stage now. */
+    run_stage_key: string | null;
     role: string | null;
     host: string;
     host_id: string;
@@ -279,12 +335,13 @@ export function claimNextRun(storage: Storage, runnerId: string): RunAssignment 
     branch: string | null;
     base: string | null;
   })[];
-  const now = new Date().toISOString();
+  const now = new Date();
+  const leaseMs = options.leaseMs ?? DEFAULT_RUNNER_LEASE_MS;
   for (const row of rows) {
     const assignment: RunAssignment = {
       runId: row.id,
       workItemId: row.work_item_id,
-      stageKey: row.stage_key ?? "",
+      stageKey: row.run_stage_key ?? "",
       role: row.role,
       host: row.host,
       hostId: row.host_id,
@@ -302,17 +359,26 @@ export function claimNextRun(storage: Storage, runnerId: string): RunAssignment 
               base: row.base,
             },
     };
-    const blocked = claimBlockReason(row, row.stage_key ?? "");
+    // `run_stage_key` is where the item was when the run was queued. The item's
+    // `stage_key` is where it is now, and a run for a stage the item left is failed.
+    const blocked = claimBlockReason(row, row.run_stage_key ?? "");
     if (blocked) {
       failAtClaim(storage, assignment, blocked);
       continue;
     }
     const result = storage.db
       .prepare(
-        `UPDATE runs SET status = 'running', runner_id = ?, head_sha = ?, updated_at = ?
+        `UPDATE runs SET status = 'running', runner_id = ?, head_sha = ?, lease_expires_at = ?,
+          updated_at = ?
          WHERE id = ? AND status = 'queued' AND runner_id IS NULL`,
       )
-      .run(runnerId, assignment.candidate?.headSha ?? null, now, row.id);
+      .run(
+        runnerId,
+        assignment.candidate?.headSha ?? null,
+        leaseDeadline(leaseMs, now.getTime()),
+        now.toISOString(),
+        row.id,
+      );
     if (result.changes === 1) return assignment;
   }
   return null;
@@ -338,6 +404,8 @@ export type CompleteRunPayload = {
     verdict: "pass" | "fail";
     commitSha: string;
     details?: string;
+    /** The criteria digest the assignment named; a verdict for other criteria is refused. */
+    criteriaSha256?: string;
   };
 };
 export function completeRun(

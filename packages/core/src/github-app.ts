@@ -46,10 +46,45 @@ type TokenResponse = { token: string; expires_at: string };
  * installation-token route), because a GitHub App installation token carries the
  * whole permission set of the App and cannot be narrowed to one repository or run.
  */
+/**
+ * A subset of what the installation allows. Left out, GitHub grants a token every
+ * permission the App holds on every repository it is installed on.
+ */
+export type InstallationTokenScope = {
+  /** Permission names as in the App's settings, with `read` or `write`. */
+  permissions?: Record<string, string>;
+  /** Full repository names (`owner/repo`) the token may reach. */
+  repositories?: string[];
+};
+/** What each caller in this system needs from the installation; nothing more. */
+export const TOKEN_PERMISSIONS = {
+  /** A reviewer reads the candidate; it never writes. */
+  reviewerRun: { contents: "read", pull_requests: "read" },
+  /** An implementer pushes a branch and opens a draft pull request. */
+  implementerRun: { contents: "write", pull_requests: "write" },
+  /** The control plane publishes the gate check and reads pull requests. */
+  controlPlane: { checks: "write", contents: "read", pull_requests: "read" },
+  /** The issue sync lists issues and their labels. */
+  issueSync: { issues: "read" },
+} as const satisfies Record<string, Record<string, string>>;
+/** The served repository, when configured; tokens are then bound to it alone. */
+export function servedRepositoryScope(): Pick<InstallationTokenScope, "repositories"> {
+  const owner = process.env.GITHUB_OWNER?.trim();
+  const repo = process.env.GITHUB_REPO?.trim();
+  return owner && repo ? { repositories: [`${owner}/${repo}`] } : {};
+}
 export async function createInstallationAccessToken(
   config: GitHubAppConfig,
+  scope: InstallationTokenScope = {},
 ): Promise<{ token: string; expiresAt: string }> {
   const jwt = createAppJwt(config);
+  const body: InstallationTokenScope = {};
+  if (scope.permissions && Object.keys(scope.permissions).length > 0) {
+    body.permissions = scope.permissions;
+  }
+  if (scope.repositories && scope.repositories.length > 0) {
+    body.repositories = scope.repositories;
+  }
   const response = await fetch(
     `${API_ROOT}/app/installations/${config.installationId}/access_tokens`,
     {
@@ -59,14 +94,20 @@ export async function createInstallationAccessToken(
         accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28",
       },
+      ...(Object.keys(body).length > 0
+        ? {
+            "content-type": "application/json",
+            body: JSON.stringify(body),
+          }
+        : {}),
       signal: AbortSignal.timeout(30_000),
     },
   );
   if (!response.ok) {
     throw new Error(`installation token failed: HTTP ${response.status}`);
   }
-  const body = (await response.json()) as TokenResponse;
-  return { token: body.token, expiresAt: body.expires_at };
+  const responseJson = (await response.json()) as TokenResponse;
+  return { token: responseJson.token, expiresAt: responseJson.expires_at };
 }
 type Headers = Record<string, string>;
 function apiHeaders(token: string, json: boolean): Headers {
@@ -297,17 +338,46 @@ export function getGateCheckRunId(
     .get(workItemId, headSha) as { check_run_id: number } | undefined;
   return row?.check_run_id ?? null;
 }
+/** The check run stored for a commit, with what it last published. */
+export function getGateCheckRun(
+  storage: Storage,
+  workItemId: string,
+  headSha: string,
+): { checkRunId: number; conclusion: string | null; summary: string | null } | null {
+  const row = storage.db
+    .prepare(
+      `SELECT check_run_id, conclusion, detail FROM gate_check_runs
+       WHERE work_item_id = ? AND head_sha = ?`,
+    )
+    .get(workItemId, headSha) as
+    | { check_run_id: number; conclusion: string | null; detail: string | null }
+    | undefined;
+  return row
+    ? { checkRunId: row.check_run_id, conclusion: row.conclusion, summary: row.detail }
+    : null;
+}
 export function saveGateCheckRunId(
   storage: Storage,
   workItemId: string,
   headSha: string,
   checkRunId: number,
+  published?: { conclusion: string | null; summary: string },
 ): void {
   storage.db
     .prepare(
-      `INSERT INTO gate_check_runs (work_item_id, head_sha, check_run_id, created_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(work_item_id, head_sha) DO UPDATE SET check_run_id = excluded.check_run_id`,
+      `INSERT INTO gate_check_runs (work_item_id, head_sha, check_run_id, conclusion, detail, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(work_item_id, head_sha) DO UPDATE SET
+         check_run_id = excluded.check_run_id,
+         conclusion = excluded.conclusion,
+         detail = excluded.detail`,
     )
-    .run(workItemId, headSha, checkRunId, new Date().toISOString());
+    .run(
+      workItemId,
+      headSha,
+      checkRunId,
+      published?.conclusion ?? null,
+      published?.summary ?? null,
+      new Date().toISOString(),
+    );
 }

@@ -14,6 +14,8 @@ import {
   listCommitCheckSuites,
   type PullRequestHead,
   readGitHubAppConfigFromEnv,
+  servedRepositoryScope,
+  TOKEN_PERMISSIONS,
 } from "./github-app.js";
 import { gateDetail, publishGateCheck } from "./github-check.js";
 import { newRunId } from "./ids.js";
@@ -25,7 +27,10 @@ import { getRunByStageEntry, getWorkItem } from "./store.js";
 async function githubToken(): Promise<string | null> {
   const app = readGitHubAppConfigFromEnv();
   if (app) {
-    const { token } = await createInstallationAccessToken(app);
+    const { token } = await createInstallationAccessToken(app, {
+      permissions: TOKEN_PERMISSIONS.controlPlane,
+      ...servedRepositoryScope(),
+    });
     return token;
   }
   const pat = process.env.GITHUB_TOKEN;
@@ -52,6 +57,22 @@ export function gateConclusion(
 }
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+/**
+ * The stored candidate cannot be confirmed as an open pull request of this repository.
+ * CI evidence is withheld for that head and the reason is in the ledger, once per head.
+ */
+function candidateUnavailable(
+  storage: Storage,
+  workItemId: string,
+  headSha: string,
+  reason: string,
+): void {
+  const cached = storage.db
+    .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`)
+    .get(workItemId, headSha) as { status: string } | undefined;
+  recordCiStatus(storage, workItemId, headSha, "failure");
+  if (cached?.status !== "failure") syncFailure(storage, workItemId, headSha, new Error(reason));
 }
 function syncFailure(storage: Storage, workItemId: string, headSha: string, error: unknown): void {
   // A failed read must neither block the caller (the verdict is already stored)
@@ -165,31 +186,57 @@ export async function syncCiForWorkItem(
   const pr = getPullRequest(storage, workItemId);
   const storedHead = pr?.headSha;
   if (!owner || !repo || !pr || !storedHead) return;
+  // CI evidence is read only for a candidate that is a pull request of this repository
+  // and can be confirmed as open on GitHub. A link to another repository, a number
+  // without a pull request, or a closed pull request gets no evidence at all.
+  if (pr.number === null || !pullRequestInRepo(pr, owner, repo)) {
+    candidateUnavailable(
+      storage,
+      workItemId,
+      storedHead,
+      "pull request link is not a pull request of this repository",
+    );
+    return;
+  }
   const token = options.token !== undefined ? options.token : await githubToken();
   if (!token) return;
   let headSha: string = storedHead;
-  if (pr.number !== null && pullRequestInRepo(pr, owner, repo)) {
-    let current: PullRequestHead | null;
-    try {
-      current = await getPullRequestHead({ owner, repo, number: pr.number, token });
-    } catch (error) {
-      // Without GitHub's answer the stored head cannot be confirmed as the current one.
-      syncFailure(storage, workItemId, storedHead, `pull request head: ${describe(error)}`);
-      return;
-    }
-    if (current?.headSha && reconcilePullRequestHead(storage, workItemId, pr, current)) {
-      headSha = current.headSha;
-    }
+  let current: PullRequestHead | null;
+  try {
+    current = await getPullRequestHead({ owner, repo, number: pr.number, token });
+  } catch (error) {
+    // Without GitHub's answer the stored head cannot be confirmed as the current one.
+    syncFailure(storage, workItemId, storedHead, `pull request head: ${describe(error)}`);
+    return;
+  }
+  if (!current) {
+    candidateUnavailable(
+      storage,
+      workItemId,
+      storedHead,
+      `pull request #${pr.number} not found on GitHub`,
+    );
+    return;
+  }
+  if (current.state === "closed") {
+    candidateUnavailable(storage, workItemId, storedHead, `pull request #${pr.number} is closed`);
+    return;
+  }
+  if (current.headSha && reconcilePullRequestHead(storage, workItemId, pr, current)) {
+    headSha = current.headSha;
   }
   let checks: Awaited<ReturnType<typeof listCommitCheckRuns>>;
   let suitesCompleted: boolean | undefined;
+  let suitesFailed: boolean | undefined;
   try {
     checks = await listCommitCheckRuns({ owner, repo, ref: headSha, token });
     // The suites say whether GitHub Actions finished creating its jobs. They are only
-    // worth a second read when the runs already seen look complete.
+    // worth a second read when the runs already seen look complete. A completed suite
+    // that did not succeed means a job failed that the required names do not cover.
     if (evaluateCiChecks(checks) !== "failure" && checks.every((c) => c.conclusion !== null)) {
       const suites = await listCommitCheckSuites({ owner, repo, ref: headSha, token });
       suitesCompleted = githubActionsSuitesCompleted(suites);
+      suitesFailed = suitesCompleted && suites.some((suite) => suite.conclusion !== "success");
     }
   } catch (error) {
     syncFailure(storage, workItemId, headSha, error);
@@ -197,8 +244,10 @@ export async function syncCiForWorkItem(
   }
   // A head that moved again during the reads is handled by the next pass.
   if (getPullRequest(storage, workItemId)?.headSha !== headSha) return;
-  refreshCiCacheFromChecks(storage, workItemId, headSha, checks, { suitesCompleted });
-  if (!pullRequestInRepo(pr, owner, repo)) return;
+  refreshCiCacheFromChecks(storage, workItemId, headSha, checks, {
+    suitesCompleted,
+    suitesFailed,
+  });
   await publishGateCheck({
     owner,
     repo,

@@ -12,9 +12,10 @@ export function tryEnterStage(
   storage: Storage,
   workItemId: string,
   targetStageKey: string,
+  options: GateCheckOptions = {},
 ): GateAttemptResult {
   if (targetStageKey.toLowerCase() === "review") {
-    return canLeaveVerify(storage, workItemId);
+    return canLeaveVerify(storage, workItemId, options);
   }
   return { allowed: true };
 }
@@ -46,7 +47,19 @@ export function authorizationStateOf(item: {
   const criteriaSha256 = item.delegate_body_sha256 ?? null;
   return { criteriaSha256, stale, valid: criteriaSha256 !== null && !stale };
 }
-export function canLeaveVerify(storage: Storage, workItemId: string): GateAttemptResult {
+export type GateCheckOptions = {
+  /**
+   * The authorization to judge, when it is not the stored one: a move to Review that
+   * arrives in the same issue update as an edited body or a removed authorization label
+   * is judged on what that update says, not on the state before it.
+   */
+  authorization?: AuthorizationState;
+};
+export function canLeaveVerify(
+  storage: Storage,
+  workItemId: string,
+  options: GateCheckOptions = {},
+): GateAttemptResult {
   const pr = storage.db
     .prepare(`SELECT head_sha FROM pull_requests WHERE work_item_id = ?`)
     .get(workItemId) as { head_sha: string | null } | undefined;
@@ -57,7 +70,8 @@ export function canLeaveVerify(storage: Storage, workItemId: string): GateAttemp
   if (verdict?.verdict !== "pass" || !verdict.current) {
     missing.push("independent_verdict");
   }
-  if (!getAuthorizationState(storage, workItemId).valid) missing.push("authorization");
+  const authorization = options.authorization ?? getAuthorizationState(storage, workItemId);
+  if (!authorization.valid) missing.push("authorization");
   const ci = storage.db
     .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`)
     .get(workItemId, headSha ?? "") as { status: string } | undefined;
@@ -80,15 +94,16 @@ export function recordVerdict(
   submittedBy: string,
   details?: string,
   criteriaSha256: string | null = getAuthorizationState(storage, workItemId).criteriaSha256,
+  runId: string | null = null,
 ): void {
   const id = sha256(`${workItemId}:${commitSha}:${role}:${submittedBy}`);
   storage.db
     .prepare(
-      `INSERT INTO verdicts (id, work_item_id, commit_sha, role, verdict, details, submitted_by, created_at, criteria_sha256)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO verdicts (id, work_item_id, commit_sha, role, verdict, details, submitted_by, created_at, criteria_sha256, run_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(work_item_id, commit_sha, role) DO UPDATE SET
          verdict = excluded.verdict, details = excluded.details, submitted_by = excluded.submitted_by,
-         criteria_sha256 = excluded.criteria_sha256`,
+         criteria_sha256 = excluded.criteria_sha256, run_id = excluded.run_id`,
     )
     .run(
       id,
@@ -100,12 +115,14 @@ export function recordVerdict(
       submittedBy,
       new Date().toISOString(),
       criteriaSha256,
+      runId,
     );
   appendEvent(storage, workItemId, "verdict.recorded", {
     commitSha,
     role,
     verdict,
     criteriaSha256,
+    runId,
   });
 }
 export function recordCiStatus(
@@ -131,6 +148,8 @@ export type ReviewerVerdict = {
   criteriaSha256: string | null;
   /** False once the item's criteria changed after this verdict, or its authorization ended. */
   current: boolean;
+  /** The successful reviewer run this verdict came from. */
+  runId: string;
 };
 /** The reviewer verdict bound to one commit of a work item, newest wins per commit and role. */
 export function getReviewerVerdict(
@@ -138,10 +157,15 @@ export function getReviewerVerdict(
   workItemId: string,
   headSha: string,
 ): ReviewerVerdict | null {
+  // A verdict counts only when the reviewer run it came from succeeded: a run that is
+  // still working, failed or was lost proves nothing, whatever a verdict row says.
   const row = storage.db
     .prepare(
-      `SELECT verdict, details, submitted_by, created_at, criteria_sha256 FROM verdicts
-       WHERE work_item_id = ? AND commit_sha = ? AND role = 'reviewer'`,
+      `SELECT v.verdict, v.details, v.submitted_by, v.created_at, v.criteria_sha256, v.run_id
+       FROM verdicts v
+       JOIN runs r ON r.id = v.run_id
+       WHERE v.work_item_id = ? AND v.commit_sha = ? AND v.role = 'reviewer'
+         AND r.status = 'succeeded'`,
     )
     .get(workItemId, headSha) as
     | {
@@ -150,6 +174,7 @@ export function getReviewerVerdict(
         submitted_by: string;
         created_at: string;
         criteria_sha256: string | null;
+        run_id: string | null;
       }
     | undefined;
   if (!row || (row.verdict !== "pass" && row.verdict !== "fail")) return null;
@@ -165,6 +190,7 @@ export function getReviewerVerdict(
     createdAt: row.created_at,
     criteriaSha256: row.criteria_sha256,
     current,
+    runId: row.run_id ?? "",
   };
 }
 export function gateCheckName(): string {

@@ -6,6 +6,18 @@ import { gateConclusion } from "./post-finish.js";
 import { claimNextRun, registerRunner } from "./runners.js";
 import { recordReviewerVerdict } from "./verdicts.js";
 
+/** A reviewer run of the item that succeeded; a verdict names the run it came from. */
+function succeededReviewerRun(storage: ReturnType<typeof openStorage>, workItemId: string) {
+  const runId = `run-${workItemId}`;
+  storage.db
+    .prepare(
+      `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, created_at, updated_at)
+       VALUES (?, ?, 'verify', ?, 'reviewer', 'succeeded', datetime('now'), datetime('now'))`,
+    )
+    .run(runId, workItemId, `${runId}:entry`);
+  return runId;
+}
+
 function seedVerifyItem(storage: ReturnType<typeof openStorage>, hostId: string, headSha: string) {
   const id = `github:${hostId}`;
   storage.db
@@ -28,11 +40,17 @@ describe("reviewer verdict from a run result", () => {
     const storage = openStorage(":memory:");
     const reviewer = registerRunner(storage, "rev", "rev-token", "reviewer");
     const id = seedVerifyItem(storage, "8", "sha8bc0000");
-    const outcome = recordReviewerVerdict(storage, reviewer, id, {
-      verdict: "pass",
-      commitSha: "sha8bc0000",
-      details: "Criteria 1 and 2 met in the diff.",
-    });
+    const outcome = recordReviewerVerdict(
+      storage,
+      reviewer,
+      id,
+      { verdict: "pass", commitSha: "sha8bc0000", details: "Criteria 1 and 2 met in the diff." },
+      {
+        runStatus: "succeeded",
+        candidateSha: "sha8bc0000",
+        runId: succeededReviewerRun(storage, id),
+      },
+    );
     expect(outcome).toEqual({ accepted: true, verdict: "pass", commitSha: "sha8bc0000" });
     expect(getReviewerVerdict(storage, id, "sha8bc0000")?.verdict).toBe("pass");
     expect(gateConclusion(storage, id)).toBe("pending");
@@ -88,7 +106,15 @@ describe("reviewer verdict from a run result", () => {
     const storage = openStorage(":memory:");
     const reviewer = registerRunner(storage, "rev", "rev-token", "reviewer");
     const id = seedVerifyItem(storage, "11", "sha11bc0000");
-    recordReviewerVerdict(storage, reviewer, id, { verdict: "fail", commitSha: "sha11bc0000" });
+    recordReviewerVerdict(
+      storage,
+      reviewer,
+      id,
+      { verdict: "fail", commitSha: "sha11bc0000" },
+      {
+        runId: succeededReviewerRun(storage, id),
+      },
+    );
     expect(gateConclusion(storage, id)).toBe("failure");
     expect(canLeaveVerify(storage, id).allowed).toBe(false);
     storage.db.close();
@@ -108,11 +134,17 @@ describe("reviewer verdict from a run result", () => {
     const storage = openStorage(":memory:");
     const reviewer = registerRunner(storage, "rev", "rev-token", "reviewer");
     const id = seedVerifyItem(storage, "13", "sha13bc0000");
-    recordReviewerVerdict(storage, reviewer, id, {
-      verdict: "pass",
-      commitSha: "sha13bc0000",
-      details: `token ghp_${"a".repeat(36)} ${"x".repeat(5000)}`,
-    });
+    recordReviewerVerdict(
+      storage,
+      reviewer,
+      id,
+      {
+        verdict: "pass",
+        commitSha: "sha13bc0000",
+        details: `token ghp_${"a".repeat(36)} ${"x".repeat(5000)}`,
+      },
+      { runId: succeededReviewerRun(storage, id) },
+    );
     const stored = getReviewerVerdict(storage, id, "sha13bc0000")?.details ?? "";
     expect(stored).not.toContain("a".repeat(36));
     expect(stored).toContain("[redacted]");

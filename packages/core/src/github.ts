@@ -62,7 +62,24 @@ export function getPullRequest(storage: Storage, workItemId: string): PullReques
 }
 
 /** GitHub Actions matrix jobs appear as "verify (22)" — normalize before matching. */
+/**
+ * The check names the operator requires, exactly, from `MDT_REQUIRED_CI_CHECKS`
+ * (comma-separated); `null` when the default rule below applies. With an explicit
+ * list every named check must be present and successful, and a matrix member or
+ * job that was never created keeps the result pending.
+ */
+export function configuredRequiredCiChecks(): string[] | null {
+  const raw = process.env.MDT_REQUIRED_CI_CHECKS?.trim();
+  if (!raw) return null;
+  const names = raw
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0);
+  return names.length > 0 ? names : null;
+}
 export function isRequiredCiCheckName(name: string): boolean {
+  const configured = configuredRequiredCiChecks();
+  if (configured) return configured.includes(name);
   const base = name.replace(/\s+\(\d+\)$/, "");
   return base === "ci" || base === "verify";
 }
@@ -81,6 +98,8 @@ const FAILED_CONCLUSIONS = new Set([
 export type CiEvaluationOptions = {
   /** `false` while a GitHub Actions suite for this commit is still queued or running. */
   suitesCompleted?: boolean;
+  /** `true` when a completed GitHub Actions suite concluded other than `success`. */
+  suitesFailed?: boolean;
 };
 /**
  * CI counts only when every required check concluded `success` from GitHub Actions
@@ -95,6 +114,11 @@ export function evaluateCiChecks(
 ): "success" | "pending" | "failure" {
   const ci = checks.filter((check) => isRequiredCiCheckName(check.name));
   if (ci.length === 0) return "pending";
+  // An explicitly required check that is not there did not run.
+  const required = configuredRequiredCiChecks();
+  if (required?.some((name) => !ci.some((check) => check.name === name))) return "pending";
+  // A job outside the required names (a container build, an image smoke) failed.
+  if (options.suitesFailed) return "failure";
   if (options.suitesCompleted === false) return "pending";
   if (ci.some((check) => check.conclusion === "skipped" || check.conclusion === "neutral")) {
     return "failure";

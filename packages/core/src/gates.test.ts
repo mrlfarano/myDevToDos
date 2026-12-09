@@ -33,6 +33,22 @@ roles:
   return parsed.pipeline;
 })();
 
+/** A reviewer run of the item that ended the given way; verdicts name the run they came from. */
+function reviewerRun(
+  storage: ReturnType<typeof openStorage>,
+  workItemId: string,
+  status = "succeeded",
+): string {
+  const id = `run-${Math.random().toString(36).slice(2, 10)}`;
+  storage.db
+    .prepare(
+      `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, created_at, updated_at)
+       VALUES (?, ?, 'verify', ?, 'reviewer', ?, datetime('now'), datetime('now'))`,
+    )
+    .run(id, workItemId, `${id}:entry`, status);
+  return id;
+}
+
 describe("verify gate", () => {
   it("refuses review without ci and verdict", () => {
     const storage = openStorage(":memory:");
@@ -67,9 +83,56 @@ describe("verify gate", () => {
       )
       .run(id);
     recordCiStatus(storage, id, "abc", "success");
-    recordVerdict(storage, id, "abc", "reviewer", "pass", "reviewer-runner");
+    recordVerdict(
+      storage,
+      id,
+      "abc",
+      "reviewer",
+      "pass",
+      "reviewer-runner",
+      undefined,
+      undefined,
+      reviewerRun(storage, id),
+    );
     const gate = canLeaveVerify(storage, id);
     expect(gate.allowed).toBe(true);
+    storage.db.close();
+  });
+
+  it("does not count a verdict whose reviewer run did not succeed", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:4";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '4', 't', 'b', 'x', 'verify', 'x', 0, datetime('now'))`,
+      )
+      .run(id);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'https://example/pr/1', 'abc', 'branch', datetime('now'))`,
+      )
+      .run(id);
+    recordCiStatus(storage, id, "abc", "success");
+    const running = reviewerRun(storage, id, "running");
+    recordVerdict(
+      storage,
+      id,
+      "abc",
+      "reviewer",
+      "pass",
+      "reviewer-runner",
+      undefined,
+      undefined,
+      running,
+    );
+    expect(canLeaveVerify(storage, id).allowed).toBe(false);
+    expect(getReviewerVerdict(storage, id, "abc")).toBeNull();
+    storage.db.prepare(`UPDATE runs SET status = 'failed' WHERE id = ?`).run(running);
+    expect(canLeaveVerify(storage, id).allowed).toBe(false);
+    storage.db.prepare(`UPDATE runs SET status = 'succeeded' WHERE id = ?`).run(running);
+    expect(canLeaveVerify(storage, id).allowed).toBe(true);
     storage.db.close();
   });
 
@@ -135,6 +198,76 @@ describe("verify gate", () => {
     storage.db.close();
   });
 
+  it("judges a move to review by the authorization arriving with it, not the stored one", () => {
+    const storage = openStorage(":memory:");
+    const id = "github:19";
+    const base: IssueSnapshot = {
+      host: "github",
+      hostId: "19",
+      title: "x",
+      body: "criteria",
+      labels: ["agent:delegate", "stage:verify"],
+      observedAt: "2026-12-08T12:00:00.000Z",
+    };
+    ingestIssueSnapshot(storage, PIPELINE, base);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'https://example/pr/19', 'abc1234', 'branch', datetime('now'))`,
+      )
+      .run(id);
+    recordCiStatus(storage, id, "abc1234", "success");
+    recordVerdict(
+      storage,
+      id,
+      "abc1234",
+      "reviewer",
+      "pass",
+      "reviewer-runner",
+      undefined,
+      sha256("criteria"),
+      reviewerRun(storage, id),
+    );
+    expect(canLeaveVerify(storage, id).allowed).toBe(true);
+
+    // The label move arrives together with a removed authorization.
+    const revoked = ingestIssueSnapshot(storage, PIPELINE, {
+      ...base,
+      labels: ["stage:review"],
+      observedAt: "2026-12-08T12:01:00.000Z",
+    });
+    expect(revoked).toMatchObject({ action: "gate_blocked", missing: ["authorization"] });
+
+    // Authorized again; then the move arrives together with an edited body.
+    ingestIssueSnapshot(storage, PIPELINE, { ...base, observedAt: "2026-12-08T12:02:00.000Z" });
+    const edited = ingestIssueSnapshot(storage, PIPELINE, {
+      ...base,
+      body: "different criteria",
+      labels: ["agent:delegate", "stage:review"],
+      observedAt: "2026-12-08T12:03:00.000Z",
+    });
+    expect(edited).toMatchObject({ action: "gate_blocked", missing: ["authorization"] });
+    const item = storage.db
+      .prepare(`SELECT stage_key, authorization_stale FROM work_items WHERE id = ?`)
+      .get(id) as { stage_key: string; authorization_stale: number };
+    expect(item.stage_key).toBe("verify");
+    expect(item.authorization_stale).toBe(1);
+
+    // Without a change to the issue, the same move enters Review.
+    ingestIssueSnapshot(storage, PIPELINE, {
+      ...base,
+      labels: ["agent:delegate", "stage:verify"],
+      observedAt: "2026-12-08T12:04:00.000Z",
+    });
+    const allowed = ingestIssueSnapshot(storage, PIPELINE, {
+      ...base,
+      labels: ["agent:delegate", "stage:review"],
+      observedAt: "2026-12-08T12:05:00.000Z",
+    });
+    expect(allowed.action).toBe("review_entered");
+    storage.db.close();
+  });
+
   it("returns review_entered when gate allows label move to review", () => {
     const storage = openStorage(":memory:");
     const id = "github:10";
@@ -151,7 +284,17 @@ describe("verify gate", () => {
       )
       .run(id);
     recordCiStatus(storage, id, "abc", "success");
-    recordVerdict(storage, id, "abc", "reviewer", "pass", "r");
+    recordVerdict(
+      storage,
+      id,
+      "abc",
+      "reviewer",
+      "pass",
+      "r",
+      undefined,
+      undefined,
+      reviewerRun(storage, id),
+    );
     const base: IssueSnapshot = {
       host: "github",
       hostId: "10",
@@ -188,7 +331,17 @@ describe("verify gate", () => {
       )
       .run(id);
     recordCiStatus(storage, id, "abc", "success");
-    recordVerdict(storage, id, "abc", "reviewer", "pass", "r");
+    recordVerdict(
+      storage,
+      id,
+      "abc",
+      "reviewer",
+      "pass",
+      "r",
+      undefined,
+      undefined,
+      reviewerRun(storage, id),
+    );
     expect(canLeaveVerify(storage, id).allowed).toBe(true);
     expect(getReviewerVerdict(storage, id, "abc")?.current).toBe(true);
     ingestIssueSnapshot(storage, PIPELINE, {
@@ -254,7 +407,17 @@ describe("ci producer check", () => {
       )
       .run(id);
     recordCiStatus(storage, id, "old", "success");
-    recordVerdict(storage, id, "new", "reviewer", "pass", "r");
+    recordVerdict(
+      storage,
+      id,
+      "new",
+      "reviewer",
+      "pass",
+      "r",
+      undefined,
+      undefined,
+      reviewerRun(storage, id),
+    );
     const gate = canLeaveVerify(storage, id);
     expect(gate.allowed).toBe(false);
     storage.db.close();

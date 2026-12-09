@@ -4,9 +4,11 @@ import { getPullRequest } from "./github.js";
 import {
   createCheckRun,
   createInstallationAccessToken,
-  getGateCheckRunId,
+  getGateCheckRun,
   readGitHubAppConfigFromEnv,
   saveGateCheckRunId,
+  servedRepositoryScope,
+  TOKEN_PERMISSIONS,
   updateCheckRun,
 } from "./github-app.js";
 export type GateCheckConclusion = "success" | "failure" | "pending";
@@ -53,7 +55,15 @@ export async function publishGateCheck(params: {
   if (!config) {
     return;
   }
-  const { token } = await createInstallationAccessToken(config);
+  const { token } = await createInstallationAccessToken(config, {
+    permissions: TOKEN_PERMISSIONS.controlPlane,
+    ...servedRepositoryScope(),
+  });
+  const summary = gateSummary(params.conclusion, params.detail);
+  const published = {
+    conclusion: params.conclusion === "pending" ? null : params.conclusion,
+    summary,
+  };
   const body = {
     name: gateCheckName(),
     headSha: params.headSha,
@@ -63,24 +73,37 @@ export async function publishGateCheck(params: {
         ? undefined
         : (params.conclusion as "success" | "failure" | "neutral"),
     title: "myDevToDos verify gate",
-    summary: gateSummary(params.conclusion, params.detail),
+    summary,
   };
-  const existingId =
+  const existing =
     params.storage && params.workItemId
-      ? getGateCheckRunId(params.storage, params.workItemId, params.headSha)
+      ? getGateCheckRun(params.storage, params.workItemId, params.headSha)
       : null;
-  if (existingId !== null) {
+  if (existing && params.storage && params.workItemId) {
+    // Unchanged since the last publication: no request. The sync runs every minute.
+    if (existing.conclusion === published.conclusion && existing.summary === published.summary) {
+      return;
+    }
     const updated = await updateCheckRun({
       ...body,
       owner: params.owner,
       repo: params.repo,
       token,
-      id: existingId,
+      id: existing.checkRunId,
     });
-    if (updated) return;
+    if (updated) {
+      saveGateCheckRunId(
+        params.storage,
+        params.workItemId,
+        params.headSha,
+        existing.checkRunId,
+        published,
+      );
+      return;
+    }
   }
   const created = await createCheckRun({ ...body, owner: params.owner, repo: params.repo, token });
   if (params.storage && params.workItemId) {
-    saveGateCheckRunId(params.storage, params.workItemId, params.headSha, created.id);
+    saveGateCheckRunId(params.storage, params.workItemId, params.headSha, created.id, published);
   }
 }
