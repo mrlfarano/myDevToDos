@@ -1,12 +1,17 @@
 import { openStorage } from "@mydevtodos/storage";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// The App key in these tests is a placeholder, so token minting is replaced.
+// The App key in these tests is a placeholder, so token minting is replaced; one
+// test makes it fail on purpose.
+const mint = vi.hoisted(() => ({ error: null as Error | null }));
 vi.mock("./github-app.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./github-app.js")>();
   return {
     ...actual,
-    createInstallationAccessToken: async () => ({ token: "ghs_test", expiresAt: "later" }),
+    createInstallationAccessToken: async () => {
+      if (mint.error) throw mint.error;
+      return { token: "ghs_test", expiresAt: "later" };
+    },
   };
 });
 
@@ -91,6 +96,35 @@ describe("syncCiForWorkItem", () => {
     delete process.env.GITHUB_APP_ID;
     delete process.env.GITHUB_APP_PRIVATE_KEY;
     delete process.env.GITHUB_APP_INSTALLATION_ID;
+    mint.error = null;
+  });
+
+  it("records a failed token mint and reads nothing, instead of throwing", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:87";
+    seedItem(storage, id, "verify");
+    seedPr(storage, id, PR_URL, "head87abc");
+    const calls = routeFetch(() => SUITES_DONE);
+    process.env.GITHUB_APP_ID = "1";
+    process.env.GITHUB_APP_PRIVATE_KEY = "not-a-key";
+    process.env.GITHUB_APP_INSTALLATION_ID = "2";
+    delete process.env.GITHUB_TOKEN;
+    mint.error = new Error("installation token failed: HTTP 422");
+
+    await expect(syncCiForWorkItem(storage, id)).resolves.toBeUndefined();
+    await expect(resyncGateItems(storage)).resolves.toBe(0);
+
+    expect(calls).toHaveLength(0);
+    const events = storage.db
+      .prepare(
+        `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,
+      )
+      .all(id) as { payload: string }[];
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0]?.payload ?? "{}").message).toBe(
+      "installation token: installation token failed: HTTP 422",
+    );
+    storage.db.close();
   });
 
   it("reads check-runs for PR head and updates gate cache (T1.8)", async () => {

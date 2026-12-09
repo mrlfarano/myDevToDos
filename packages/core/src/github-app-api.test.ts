@@ -99,17 +99,18 @@ describe("GitHub App REST helpers (T1.8)", () => {
       await mint(TOKEN_PERMISSIONS.controlPlane);
 
       expect(fetchMock.mock.calls[0]?.[0]).toContain("/app/installations/456/access_tokens");
+      // The repository scope is the bare name; GitHub refuses `owner/name`.
       expect(bodyOf(0)).toEqual({
         permissions: { contents: "read", pull_requests: "read" },
-        repositories: ["org/repo"],
+        repositories: ["repo"],
       });
       expect(bodyOf(1)).toEqual({
         permissions: { contents: "write", pull_requests: "write" },
-        repositories: ["org/repo"],
+        repositories: ["repo"],
       });
       expect(bodyOf(2)).toEqual({
         permissions: { issues: "read" },
-        repositories: ["org/repo"],
+        repositories: ["repo"],
       });
       // No served repository configured: the token still carries only its permissions.
       expect(bodyOf(3)).toEqual({

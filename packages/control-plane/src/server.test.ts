@@ -296,6 +296,48 @@ roles:
     expect(JSON.stringify(unchecked.json())).not.toContain("token");
   });
 
+  it("answers a refused installation token with its reason, not a 500", async () => {
+    const storage = openStorage(":memory:");
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const registered = await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: REVIEWER_OPERATOR,
+      payload: { name: "r", token: "secret-runner", runnerRole: "reviewer" },
+    });
+    const runnerId = (registered.json() as { runnerId: string }).runnerId;
+    storage.db
+      .prepare(
+        `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, runner_id, created_at, updated_at)
+         VALUES ('run-96', 'github:96', 'verify', 'run-96:entry', 'reviewer', 'running', ?, datetime('now'), datetime('now'))`,
+      )
+      .run(runnerId);
+    const saved = ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_INSTALLATION_ID"].map(
+      (name) => [name, process.env[name]] as const,
+    );
+    // A configured App whose key is not a key: GitHub is never reached and nothing is minted.
+    process.env.GITHUB_APP_ID = "1";
+    process.env.GITHUB_APP_PRIVATE_KEY = "not-a-key";
+    process.env.GITHUB_APP_INSTALLATION_ID = "2";
+    try {
+      const refused = await app.inject({
+        method: "POST",
+        url: "/api/v1/github/installation-token",
+        headers: { authorization: "Bearer secret-runner" },
+      });
+      expect(refused.statusCode).toBe(502);
+      const body = refused.json() as { error: string; message: string };
+      expect(body.error).toBe("installation_token_refused");
+      expect(body.message.length).toBeGreaterThan(0);
+      expect(JSON.stringify(body)).not.toContain("ghs_");
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
   it("lists and revokes runners with the operator token only", async () => {
     const storage = openStorage(":memory:");
     app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });

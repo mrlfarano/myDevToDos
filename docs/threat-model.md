@@ -80,6 +80,7 @@ What the code enforces today (checked by tests in `packages/control-plane/src/*.
 | Same run result delivered twice | stored once; second delivery 200 `duplicate` | `finish-run.test.ts` |
 | Verdict on a failed reviewer run | refused, `verdict.refused` event | "records the explicit verdict…" |
 | CI read fails on GitHub | cached state kept, `ci.sync_failed` event | "keeps the cached CI status…" |
+| GitHub refuses the narrowed installation token | `ci.sync_failed` event with the reason, no GitHub read, an accepted run result still answers 200; a runner asking for the token gets 502 `installation_token_refused` | "records a failed token mint…", "answers a refused installation token…" |
 | Caller-supplied CI with the App configured | 409 `ci_ingest_disabled` | "stops taking CI evidence from a caller…" |
 | Container images | built on every pull request; Compose starts without a default token, publishes on loopback, and the stub runner completes a claimed run | CI job `images` |
 

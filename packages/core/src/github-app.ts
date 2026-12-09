@@ -67,11 +67,12 @@ export const TOKEN_PERMISSIONS = {
   /** The issue sync lists issues and their labels. */
   issueSync: { issues: "read" },
 } as const satisfies Record<string, Record<string, string>>;
-/** The served repository, when configured; tokens are then bound to it alone. */
+/** The served repository, when configured; tokens are then bound to it alone.
+ * GitHub expects the bare repository name here (`myDevToDos`), not `owner/name`:
+ * the full name is refused with 422 as "not accessible to the parent installation". */
 export function servedRepositoryScope(): Pick<InstallationTokenScope, "repositories"> {
-  const owner = process.env.GITHUB_OWNER?.trim();
   const repo = process.env.GITHUB_REPO?.trim();
-  return owner && repo ? { repositories: [`${owner}/${repo}`] } : {};
+  return repo ? { repositories: [repo] } : {};
 }
 export async function createInstallationAccessToken(
   config: GitHubAppConfig,

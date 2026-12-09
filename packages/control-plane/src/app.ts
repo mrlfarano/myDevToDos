@@ -427,14 +427,23 @@ export function buildApp(options: AppOptions): FastifyInstance {
     if (!config) {
       return reply.status(503).send({ error: "github_app_not_configured" });
     }
-    const installation = await createInstallationAccessToken(config, {
-      permissions:
-        active.role === "reviewer"
-          ? TOKEN_PERMISSIONS.reviewerRun
-          : TOKEN_PERMISSIONS.implementerRun,
-      ...servedRepositoryScope(),
-    });
-    return { token: installation.token, expiresAt: installation.expiresAt };
+    try {
+      const installation = await createInstallationAccessToken(config, {
+        permissions:
+          active.role === "reviewer"
+            ? TOKEN_PERMISSIONS.reviewerRun
+            : TOKEN_PERMISSIONS.implementerRun,
+        ...servedRepositoryScope(),
+      });
+      return { token: installation.token, expiresAt: installation.expiresAt };
+    } catch (error) {
+      // GitHub refused the narrowed token (an App without the needed permission, or a
+      // repository it cannot see). The reason is for the operator; no token exists.
+      return reply.status(502).send({
+        error: "installation_token_refused",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 
   // Operator check that the GitHub App is configured and its key is accepted. The token

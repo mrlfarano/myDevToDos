@@ -181,6 +181,20 @@ export async function syncCiForWorkItem(
   workItemId: string,
   options: { token?: string | null } = {},
 ): Promise<void> {
+  try {
+    await readCiForWorkItem(storage, workItemId, options);
+  } catch (error) {
+    // A run result is stored before this runs, so a failed read must never turn into a
+    // refused result: the cached CI status stays and the ledger says why nothing was read.
+    const storedHead = getPullRequest(storage, workItemId)?.headSha;
+    if (storedHead) syncFailure(storage, workItemId, storedHead, error);
+  }
+}
+async function readCiForWorkItem(
+  storage: Storage,
+  workItemId: string,
+  options: { token?: string | null } = {},
+): Promise<void> {
   const owner = process.env.GITHUB_OWNER;
   const repo = process.env.GITHUB_REPO;
   const pr = getPullRequest(storage, workItemId);
@@ -198,7 +212,14 @@ export async function syncCiForWorkItem(
     );
     return;
   }
-  const token = options.token !== undefined ? options.token : await githubToken();
+  let token: string | null | undefined;
+  try {
+    token = options.token !== undefined ? options.token : await githubToken();
+  } catch (error) {
+    // No token, no GitHub read: the stored CI status stays and the event says why.
+    syncFailure(storage, workItemId, storedHead, `installation token: ${describe(error)}`);
+    return;
+  }
   if (!token) return;
   let headSha: string = storedHead;
   let current: PullRequestHead | null;
@@ -288,7 +309,13 @@ export async function resyncGateItems(
   const owner = process.env.GITHUB_OWNER;
   const repo = process.env.GITHUB_REPO;
   if (!owner || !repo) return 0;
-  const token = options.token !== undefined ? options.token : await githubToken();
+  let token: string | null | undefined;
+  try {
+    token = options.token !== undefined ? options.token : await githubToken();
+  } catch {
+    // Nothing can be read this pass; the next one tries again.
+    return 0;
+  }
   if (!token) return 0;
   let synced = 0;
   for (const workItemId of listGateWorkItemIds(storage)) {
