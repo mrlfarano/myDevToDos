@@ -21,8 +21,10 @@ BASE="${BASE%/}"
 code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/health")"
 [[ "$code" == "200" ]] || { echo "health answered ${code}" >&2; exit 1; }
 
-"$ROOT/scripts/ph1-gate-api-smoke-remote.sh"
-smoke=$?
+# Exit 3 means the control plane reads CI from GitHub; the smoke is then repeated
+# against a real commit. `set -e` must not stop the script on that code.
+smoke=0
+"$ROOT/scripts/ph1-gate-api-smoke-remote.sh" || smoke=$?
 if [ "$smoke" = "3" ]; then
   echo "verify-ph1-live: the control plane reads CI from GitHub; repeating the smoke against a real commit"
   MDT_SMOKE_LIVE_CI=1 MDT_REPO_ROOT="${MDT_REPO_ROOT:-$ROOT}" "$ROOT/scripts/ph1-gate-api-smoke-remote.sh"
