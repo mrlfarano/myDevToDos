@@ -7,7 +7,8 @@ name: Deploy to Coolify
 # It runs for a push to this repository's main branch only. A run of another
 # repository's workflow, another branch, a pull request, or a failed CI run deploys
 # nothing. "Run workflow" deploys the commit it was started from, after the same
-# check that CI succeeded for it on main.
+# check that CI succeeded for a push to main; started from another branch it
+# deploys nothing.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -28,7 +29,7 @@ concurrency:
 jobs:
   deploy:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        github.event.workflow_run.head_branch == 'main' &&
@@ -46,9 +47,9 @@ jobs:
           else
             sha="${{ github.event.workflow_run.head_sha }}"
           fi
-          # Both paths deploy a commit only when its CI run on main succeeded.
+          # Both paths deploy a commit only when its CI run for a push to main succeeded.
           passed="$(gh run list --repo "${{ github.repository }}" --workflow CI \
-            --branch main --commit "$sha" --status success --limit 1 \
+            --branch main --commit "$sha" --event push --status success --limit 1 \
             --json databaseId --jq 'length')"
           if [ "$passed" != "1" ]; then
             echo "::error title=Deploy stopped::No successful CI run on main for ${sha}."
@@ -91,7 +92,7 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
 
-      - name: Pin the application to the tested commit
+      - name: Pin the application to the tested commit and turn auto deploy off
         if: steps.check.outputs.configured == 'true'
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
@@ -104,12 +105,34 @@ jobs:
             "${COOLIFY_URL%/}/api/v1/applications/${COOLIFY_APP_UUID}" \
             -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
             -H 'content-type: application/json' -H 'accept: application/json' \
-            -d "{\"git_commit_sha\":\"${SHA}\"}")"
+            -d "{\"git_commit_sha\":\"${SHA}\",\"is_auto_deploy_enabled\":false}")"
           if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
             echo "::error title=Deploy stopped::Pinning the application to ${SHA} answered HTTP ${code}: $(head -c 600 "$RUNNER_TEMP/pin.json")"
             exit 1
           fi
-          echo "Application ${COOLIFY_APP_UUID} pinned to ${SHA}"
+          # Read it back. The deploy request takes no commit: Coolify deploys whatever
+          # the application is pinned to. And with auto deploy on, Coolify's own git
+          # webhook deploys every later push, including one whose CI failed.
+          code="$(curl -sS -o "$RUNNER_TEMP/app.json" -w '%{http_code}' \
+            "${COOLIFY_URL%/}/api/v1/applications/${COOLIFY_APP_UUID}" \
+            -H "Authorization: Bearer ${COOLIFY_TOKEN}" -H 'accept: application/json')"
+          if [ "$code" != "200" ]; then
+            echo "::error title=Deploy stopped::Reading application ${COOLIFY_APP_UUID} back answered HTTP ${code}: $(head -c 600 "$RUNNER_TEMP/app.json")"
+            exit 1
+          fi
+          pinned="$(jq -r '.git_commit_sha // empty' "$RUNNER_TEMP/app.json")"
+          # Not `// empty`: jq treats the boolean false as empty there.
+          auto="$(jq -r '.settings.is_auto_deploy_enabled
+            | if . == true then "true" elif . == false then "false" else "unknown" end' "$RUNNER_TEMP/app.json")"
+          if [ "$pinned" != "$SHA" ]; then
+            echo "::error title=Deploy stopped::Application ${COOLIFY_APP_UUID} is pinned to '${pinned:-nothing}', not to ${SHA}."
+            exit 1
+          fi
+          if [ "$auto" != "false" ]; then
+            echo "::error title=Deploy stopped::Auto deploy is on for application ${COOLIFY_APP_UUID} (is_auto_deploy_enabled is '${auto:-unknown}'). With it on, Coolify deploys every push on its own; turn it off in the application's settings."
+            exit 1
+          fi
+          echo "Application ${COOLIFY_APP_UUID} pinned to ${SHA}; auto deploy is off"
 
       - name: Deploy
         id: deploy
@@ -130,7 +153,7 @@ jobs:
               -H 'content-type: application/json' -H 'accept: application/json' \
               -d '{}')"
             if [ "$code" = "429" ] && [ "$attempt" -lt 6 ]; then
-              wait="$(grep -i '^retry-after:' "$RUNNER_TEMP/deploy.headers" | tail -n1 | tr -dc '0-9')"
+              wait="$({ grep -i '^retry-after:' "$RUNNER_TEMP/deploy.headers" || true; } | tail -n1 | tr -dc '0-9')"
               echo "Coolify's deployment queue is full; retrying in ${wait:-60}s (attempt ${attempt})"
               sleep "${wait:-60}"
               continue
@@ -196,13 +219,15 @@ jobs:
           HEALTH_URL: ${{ vars.COOLIFY_HEALTH_URL }}
         run: |
           set -euo pipefail
+          # The control plane answers 200 also with "status": "degraded"; only "ok" passes.
           for _ in $(seq 1 12); do
-            if curl -fsS --max-time 10 "$HEALTH_URL"; then
-              echo
+            body="$(curl -sS --max-time 10 "$HEALTH_URL" 2>/dev/null || true)"
+            if [ "$(printf '%s' "$body" | jq -r '.status // empty' 2>/dev/null || true)" = "ok" ]; then
               echo "Health check passed: $HEALTH_URL"
+              echo "$body"
               exit 0
             fi
             sleep 10
           done
-          echo "::error title=Deploy failed::Health check did not pass within two minutes: $HEALTH_URL"
+          echo "::error title=Deploy failed::Health check did not answer status ok within two minutes: $HEALTH_URL"
           exit 1

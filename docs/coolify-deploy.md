@@ -78,15 +78,17 @@ Add a **persistent volume** mounted at `/data`, and set the health check path to
 The application's own URL is whatever domain you give it in Coolify. A dashboard
 that only the tailnet can reach does not make that URL private: check the domain
 you set and, for a public one, set `MDT_BOARD_TOKEN`. Routes that change state
-always need a setup token.
+need the operator token (`MDT_RUNNER_SETUP_TOKEN`) or a registered runner's own
+token; registering a reviewer runner needs `MDT_REVIEWER_SETUP_TOKEN`.
 
 ### 2. Create an API token
 
 Keys & Tokens → API Tokens → create a token with the abilities **`read`**,
 **`write`** and **`deploy`**. The workflow uses `write` to pin the application to
-the tested commit (`PATCH /api/v1/applications/{uuid}`), `deploy` to start the
-deployment (`POST /api/v1/deploy`) and `read` to follow it
-(`GET /api/v1/deployments/{uuid}`). Copy it once.
+the tested commit and turn auto deploy off (`PATCH /api/v1/applications/{uuid}`),
+`deploy` to start the deployment (`POST /api/v1/deploy`) and `read` to read the
+application back and follow the deployment (`GET /api/v1/applications/{uuid}`,
+`GET /api/v1/deployments/{uuid}`). Copy it once.
 
 ### 3. Copy the application UUID
 
@@ -132,21 +134,28 @@ with a token that cannot do every step.
    was for another branch, a pull request, another repository's fork of the
    workflow, or a failed run.
 3. It resolves the commit: the head of the CI run, or for **Run workflow** the
-   commit the workflow was started from. Either way it checks with GitHub that
-   CI succeeded for that exact commit on `main`.
-4. It checks the configuration, joins Tailscale, and pins the application to the
-   commit (`git_commit_sha`). The application stays pinned to it until the next
-   deploy; Coolify's own auto-deploy of later pushes is therefore off for as long
-   as this workflow is in use.
-5. It asks Coolify to deploy the application, retrying when Coolify's deployment
+   commit the workflow was started from. **Run workflow** deploys only when it is
+   started on the `main` branch. Either way it checks with GitHub that CI
+   succeeded for that exact commit after a push to `main`.
+4. It checks the configuration and joins Tailscale.
+5. It pins the application to the commit (`git_commit_sha`), turns **Auto
+   Deploy** off (`is_auto_deploy_enabled: false`), and reads the application
+   back. It stops unless the pin is the commit and auto deploy is off.
+6. It asks Coolify to deploy the application, retrying when Coolify's deployment
    queue is full, and requires a deployment id for this application in the answer
-   (Coolify answers HTTP 200 also when it refuses).
-6. It waits for the deployment to finish and, when `COOLIFY_HEALTH_URL` is set,
-   checks the health endpoint.
+   (Coolify answers HTTP 200 also when it refuses). The deploy request takes no
+   commit: Coolify builds what the application is pinned to, which is why the pin
+   is set and read back first.
+7. It waits for the deployment to finish and, when `COOLIFY_HEALTH_URL` is set,
+   checks that the health endpoint answers `"status": "ok"`.
 
-A failed CI run never triggers a deploy. A manual deploy with the Coolify
-dashboard, the MCP `deploy` tool or the webhook deploys whatever commit the
-application is pinned to at that moment.
+Auto Deploy is the one setting the workflow changes on the application. With it
+on, Coolify's own git webhook deploys every push it sees, including a commit
+whose CI failed, and this workflow could not prevent that. With it off, the
+webhook deploys nothing and every deployment goes through the steps above. A
+failed CI run never triggers a deploy. A manual deploy (the dashboard's Deploy
+button, the MCP `deploy` tool) deploys the pinned commit, the last one this
+workflow deployed, until someone changes the pin or turns Auto Deploy on.
 
 ## Checking a deployment
 
@@ -164,7 +173,9 @@ application is pinned to at that moment.
 
 Delete the two variables and the three secrets to stop automatic deploys without
 removing the workflow. The application then stays pinned to the last deployed
-commit; set its commit to `HEAD` in Coolify to deploy the branch tip again.
+commit with Auto Deploy off, so nothing deploys until you act: set its commit to
+`HEAD` and turn Auto Deploy on in Coolify to deploy the branch tip on every push
+again.
 
 The workflow is bound to `main` of the repository it runs in. It never deploys
 another branch, a pull request head, or a fork.
