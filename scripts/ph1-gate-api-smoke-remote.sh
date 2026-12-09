@@ -7,8 +7,8 @@
 # Optional: MDT_SMOKE_LIVE_CI=1
 #   With a GitHub App the control plane reads CI itself and refuses caller-supplied
 #   checks, so the smoke then uses a real commit and waits for its CI to conclude.
-#   MDT_REPO_ROOT (checkout whose HEAD is the commit; default .), MDT_SMOKE_PR
-#   (pull request number for the URL; default 1), MDT_SMOKE_CI_WAIT seconds (480).
+#   MDT_REPO_ROOT (checkout whose HEAD is the commit; default .),
+#   MDT_SMOKE_CI_WAIT seconds (480).
 set -euo pipefail
 
 BASE="${MDT_CONTROL_PLANE_URL:-}"
@@ -23,15 +23,15 @@ LIVE_CI="${MDT_SMOKE_LIVE_CI:-0}"
 HOST_ID="${HOST_ID:-$((9100 + RANDOM % 800))}"
 WORK="github:${HOST_ID}"
 REV_TOKEN="ph1-gate-smoke-${HOST_ID}-$$"
+# The seeded pull request uses an URL outside the served repository on purpose: the
+# control plane publishes gate checks only for its own pull requests, so a smoke
+# never leaves a check run on the real commit.
+HEAD_SHA="$(openssl rand -hex 20)"
 if [ "$LIVE_CI" = "1" ]; then
   HEAD_SHA="$(git -C "${MDT_REPO_ROOT:-.}" rev-parse HEAD)"
-  PR_NUMBER="${MDT_SMOKE_PR:-1}"
-  PR_URL="https://github.com/${GITHUB_OWNER:-mrlfarano}/${GITHUB_REPO:-myDevToDos}/pull/${PR_NUMBER}"
-else
-  HEAD_SHA="$(openssl rand -hex 20)"
-  PR_NUMBER=900
-  PR_URL="https://github.com/example/pull/900"
 fi
+PR_NUMBER=900
+PR_URL="https://github.com/example/pull/900"
 
 operator() { echo "authorization: Bearer ${SETUP}"; }
 reviewer_setup() { echo "authorization: Bearer ${REV_SETUP}"; }
@@ -88,7 +88,7 @@ if [ "$LIVE_CI" = "1" ]; then
     open="$(gate | jq '[.ciChecks[] | select(.conclusion == null or .conclusion == "" or .conclusion == "queued" or .conclusion == "in_progress" or .conclusion == "pending" or .conclusion == "waiting" or .conclusion == "requested")] | length')"
     if [ "$open" = "0" ]; then break; fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-      echo "CI on ${HEAD_SHA} did not conclude within ${MDT_SMOKE_CI_WAIT:-480}s: $(gate | jq -c '.ciChecks')" >&2
+      echo "CI on ${HEAD_SHA} did not conclude within ${MDT_SMOKE_CI_WAIT:-480}s: $(gate | jq -c '[.ciChecks[] | {name, conclusion, app: .app.slug}]')" >&2
       exit 1
     fi
     sleep 15
@@ -98,7 +98,7 @@ fi
 entered="$(post_issue stage:review)"
 if ! echo "$entered" | grep -q review_entered; then
   echo "expected review_entered, got: $entered" >&2
-  echo "gate: $(gate | jq -c '{gate, ciChecks, verdict}')" >&2
+  echo "gate: $(gate | jq -c '{gate, ciChecks: [.ciChecks[] | {name, conclusion, app: .app.slug}], verdict: (.verdict | if . then {verdict, commitSha} else null end)}')" >&2
   exit 1
 fi
 

@@ -62,12 +62,53 @@ export async function syncCiForWorkItem(storage: Storage, workItemId: string): P
     return;
   }
   refreshCiCacheFromChecks(storage, workItemId, pr.headSha, checks);
+  if (!pullRequestInRepo(pr, owner, repo)) return;
   await publishGateCheck({
     owner,
     repo,
     headSha: pr.headSha,
     conclusion: gateConclusion(storage, workItemId),
   }).catch(() => undefined);
+}
+
+/** Gate checks are published only for pull requests of the repository being served. */
+export function pullRequestInRepo(pr: { url: string }, owner: string, repo: string): boolean {
+  const host = process.env.GITHUB_HOST ?? "github.com";
+  return pr.url.replace(/^https:\/\//, "").startsWith(`${host}/${owner}/${repo}/pull/`);
+}
+
+export function listVerifyWorkItemIds(storage: Storage): string[] {
+  return (
+    storage.db
+      .prepare(
+        `SELECT w.id FROM work_items w
+         JOIN pull_requests p ON p.work_item_id = w.id
+         WHERE lower(w.stage_key) = 'verify'`,
+      )
+      .all() as { id: string }[]
+  ).map((row) => row.id);
+}
+
+/**
+ * Re-reads CI for every item waiting in Verify. Until webhooks exist (T5.4) this is
+ * what keeps the gate check current when CI concludes after the last run event.
+ */
+export async function resyncVerifyItems(storage: Storage): Promise<number> {
+  const owner = process.env.GITHUB_OWNER;
+  const repo = process.env.GITHUB_REPO;
+  if (!owner || !repo) return 0;
+  const token = await githubToken();
+  if (!token) return 0;
+  let synced = 0;
+  for (const workItemId of listVerifyWorkItemIds(storage)) {
+    try {
+      await syncCiForWorkItem(storage, workItemId);
+      synced += 1;
+    } catch {
+      // one failing item must not stop the others
+    }
+  }
+  return synced;
 }
 
 export async function publishGateIfReviewEntered(
@@ -81,6 +122,7 @@ export async function publishGateIfReviewEntered(
   const repo = process.env.GITHUB_REPO;
   const pr = getPullRequest(storage, workItemId);
   if (!owner || !repo || !pr?.headSha) return;
+  if (!pullRequestInRepo(pr, owner, repo)) return;
   const gate = canLeaveVerify(storage, workItemId);
   if (!gate.allowed) return;
   await publishGateCheck({ owner, repo, headSha: pr.headSha, conclusion: "success" }).catch(

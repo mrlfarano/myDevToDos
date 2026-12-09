@@ -20,7 +20,7 @@ export async function startControlPlane() {
     staticRoot: STATIC_ROOT,
     pipelinePath: PIPELINE_PATH,
   });
-  return startApp(app, PORT);
+  return startApp(app, PORT, { storage });
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
