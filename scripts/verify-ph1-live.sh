@@ -4,6 +4,8 @@
 # GitHub App check answers for the operator.
 #
 # Needs:   MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN, MDT_REVIEWER_SETUP_TOKEN
+#          MDT_IMPLEMENTER_SETUP_TOKEN when the control plane separates registration
+#          from operation (the operator token is the fallback of an older checkout)
 # Optional: MDT_SMOKE_LIVE_CI=1 (see ph1-gate-api-smoke-remote.sh), MDT_SMOKE_CI_WAIT.
 # The GitHub App check expects 503 without an App and 200 with one, as the control
 # plane reports it through the gate smoke.
@@ -36,11 +38,13 @@ elif [ "$smoke" != "0" ]; then
   exit "$smoke"
 fi
 
-# Registration works with the setup token. The identity is random and revoked at the end.
+# Registration works with the implementer secret (the operator token only where no
+# separate secret exists). The identity is random and revoked at the end.
 TOKEN="$(openssl rand -hex 32)"
+IMPLEMENTER_SETUP="${MDT_IMPLEMENTER_SETUP_TOKEN:-$SETUP}"
 RUNNER_ID="$(curl -fsS -X POST "${BASE}/api/v1/runners/register" -H 'content-type: application/json' \
-  -H "authorization: Bearer ${SETUP}" \
-  -d "{\"name\":\"verify-ph1-live\",\"token\":\"${TOKEN}\",\"runnerRole\":\"implementer\"}" | jq -r .runnerId)"
+  -H "authorization: Bearer ${IMPLEMENTER_SETUP}" \
+  -d "{\"name\":\"verify-ph1-live-$(openssl rand -hex 4)\",\"token\":\"${TOKEN}\",\"runnerRole\":\"implementer\"}" | jq -r .runnerId)"
 cleanup() {
   curl -s -o /dev/null -X DELETE "${BASE}/api/v1/runners/${RUNNER_ID}" -H "authorization: Bearer ${SETUP}" || true
 }

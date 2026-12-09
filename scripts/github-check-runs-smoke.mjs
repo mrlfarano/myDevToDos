@@ -28,6 +28,6 @@ const gate = evaluateCiChecks(checks);
 console.log(`evaluateCiChecks: ${gate}`);
 if (gate === "pending") {
   console.log(
-    "note: gate expects a GitHub Actions check named 'ci' or 'verify' (.github/workflows/ci.yml job verify)",
+    `note: the gate requires the names in MDT_REQUIRED_CI_CHECKS (here: ${process.env.MDT_REQUIRED_CI_CHECKS ?? "unset, so CI is never a success"}); this read lists check runs only, without the suite completion the gate also needs`,
   );
 }

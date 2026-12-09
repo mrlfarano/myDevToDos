@@ -15,7 +15,8 @@ The product is under active development. Planning lives in [docs/PRD.md](docs/PR
 ## Try the skeleton
 
 ```bash
-export MDT_RUNNER_SETUP_TOKEN="$(openssl rand -hex 16)"   # no default; keep it for the commands below
+export MDT_RUNNER_SETUP_TOKEN="$(openssl rand -hex 16)"        # operator secret; no default
+export MDT_IMPLEMENTER_SETUP_TOKEN="$(openssl rand -hex 16)"    # runner registration; no default
 docker compose up --build
 ```
 

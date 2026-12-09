@@ -47,10 +47,18 @@ if [ -d "$DEST" ] && [ ! -d "$DEST/.git" ]; then
       launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || { gone=1; break; }
       sleep 1
     done
-    [ "$gone" = 1 ] || echo "warning: $label is still loaded after bootout" >&2
+    [ "$gone" = 1 ] || { echo "warning: $label is still loaded after bootout" >&2; return 1; }
   }
-  stop_service com.mydevtodos.control-plane
-  stop_service com.mydevtodos.runner
+  quiet=1
+  stop_service com.mydevtodos.control-plane || quiet=0
+  stop_service com.mydevtodos.runner || quiet=0
+  if [ "$quiet" = 0 ]; then
+    # A service that may still write data/: nothing is copied and nothing moves.
+    launchctl kickstart -k "gui/$(id -u)/com.mydevtodos.control-plane" 2>/dev/null || true
+    rm -rf "$STAGE"
+    echo "Deploy stopped: a service is still loaded, so data/ is not copied while it may write. Unload it (launchctl bootout gui/$(id -u)/com.mydevtodos.<service>) and run the deploy again." >&2
+    exit 1
+  fi
   for f in .env .env.runner github-app.env; do
     [ -f "$DEST/$f" ] && cp "$DEST/$f" "$STAGE/$f" && chmod 600 "$STAGE/$f"
   done
@@ -120,6 +128,7 @@ npm run build
 mkdir -p "$DEST/data" "$DEST/logs"
 if [ ! -f "$DEST/.env" ]; then
   TOKEN="$(openssl rand -hex 16)"
+  IMPL_TOKEN="$(openssl rand -hex 16)"
   (umask 077; cat >"$DEST/.env") <<ENV
 # Default 9080/9081 — Hammer often uses 8080 (python) and 8081 (llama-server)
 PORT=9080
@@ -127,6 +136,7 @@ SQLITE_PATH=$DEST/data/mydevtodos.sqlite
 STATIC_ROOT=$DEST/packages/web/dist
 MDT_PIPELINE_PATH=$DEST/mydevtodos.yaml
 MDT_RUNNER_SETUP_TOKEN=${TOKEN}
+MDT_IMPLEMENTER_SETUP_TOKEN=${IMPL_TOKEN}
 RUNNER_PORT=9081
 MDT_CONTROL_PLANE_URL=http://127.0.0.1:9080
 MDT_RUNNER_NAME=hammer-runner
@@ -137,12 +147,19 @@ MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net
 GITHUB_OWNER=mrlfarano
 GITHUB_REPO=myDevToDos
 ENV
-  echo "Wrote $DEST/.env (saved MDT_RUNNER_SETUP_TOKEN there)"
+  echo "Wrote $DEST/.env (saved MDT_RUNNER_SETUP_TOKEN and MDT_IMPLEMENTER_SETUP_TOKEN there)"
+elif ! grep -q '^MDT_IMPLEMENTER_SETUP_TOKEN=' "$DEST/.env"; then
+  # A host set up before the two secrets were split: the implementer runner gets its
+  # own registration secret, and the operator token stays on the control plane.
+  IMPL_TOKEN="$(openssl rand -hex 16)"
+  (umask 077; printf '\n# Added by scripts/hammer/deploy.sh: the implementer runner registers with this, not with the operator token.\nMDT_IMPLEMENTER_SETUP_TOKEN=%s\n' "$IMPL_TOKEN" >>"$DEST/.env")
+  echo "Added MDT_IMPLEMENTER_SETUP_TOKEN to $DEST/.env (registration secret of the implementer runner)"
 fi
 # .env holds the runner setup token and the App private key: readable by the owner only.
 chmod 600 "$DEST/.env"
 # The runner process gets its own file with an allowlist of variables (no App key, no
-# operator token, only the setup token of its role).
+# operator token, only the setup token of its role); the render stops the deploy when
+# the implementer secret is missing.
 "$DEST/scripts/hammer/render-runner-env.sh"
 # shellcheck disable=SC1091
 set -a && source "$DEST/.env" && set +a

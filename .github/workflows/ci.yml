@@ -72,15 +72,29 @@ jobs:
     permissions:
       contents: read
     env:
-      # Compose has no default setup token; `up` and `down` both need one, so it is
-      # set for the whole job. This value lives as long as the job.
-      MDT_RUNNER_SETUP_TOKEN: ci-${{ github.run_id }}-${{ github.run_attempt }}
+      # Compose has no default for either secret; `up`, `config` and `down` all need
+      # them, so they are set for the whole job. These values live as long as the job.
+      MDT_RUNNER_SETUP_TOKEN: ci-operator-${{ github.run_id }}-${{ github.run_attempt }}
+      MDT_IMPLEMENTER_SETUP_TOKEN: ci-implementer-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30af803 # v6.1.0
       - name: Build both images
         run: |
           docker build -f docker/control-plane.Dockerfile -t mydevtodos/control-plane:ci .
           docker build -f docker/runner.Dockerfile -t mydevtodos/runner:ci .
+      - name: Check which service receives which secret
+        run: |
+          # The resolved Compose file, not its text: the runner's environment must hold
+          # the implementer secret and nothing of the operator's.
+          docker compose config --format json > "$RUNNER_TEMP/compose.json"
+          runner_env="$(jq -c '.services.runner.environment' "$RUNNER_TEMP/compose.json")"
+          plane_env="$(jq -c '.services["control-plane"].environment' "$RUNNER_TEMP/compose.json")"
+          echo "runner environment keys: $(echo "$runner_env" | jq -r 'keys | join(", ")')"
+          echo "control-plane environment keys: $(echo "$plane_env" | jq -r 'keys | join(", ")')"
+          echo "$runner_env" | jq -e --arg token "$MDT_IMPLEMENTER_SETUP_TOKEN" '.MDT_IMPLEMENTER_SETUP_TOKEN == $token' >/dev/null
+          echo "$runner_env" | jq -e 'has("MDT_RUNNER_SETUP_TOKEN") | not' >/dev/null
+          echo "$runner_env" | jq -e --arg token "$MDT_RUNNER_SETUP_TOKEN" 'tostring | contains($token) | not' >/dev/null
+          echo "$plane_env" | jq -e --arg operator "$MDT_RUNNER_SETUP_TOKEN" --arg implementer "$MDT_IMPLEMENTER_SETUP_TOKEN" '.MDT_RUNNER_SETUP_TOKEN == $operator and .MDT_IMPLEMENTER_SETUP_TOKEN == $implementer' >/dev/null
       - name: Start the stack, read both health endpoints, and run one claim
         run: |
           docker compose up -d --wait

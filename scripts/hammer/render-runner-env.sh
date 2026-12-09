@@ -6,9 +6,10 @@
 # read the environment of its parent.
 #
 # The runner receives: its own identity and limits, the repository, the model key (the
-# agent needs it), and the one setup token that matches its role. An implementer runner
-# gets MDT_IMPLEMENTER_SETUP_TOKEN (registration only) when .env has it; the operator
-# token is the fallback for hosts set up before that variable existed.
+# agent needs it), and the one setup token that matches its role: an implementer runner
+# gets MDT_IMPLEMENTER_SETUP_TOKEN, a reviewer runner MDT_REVIEWER_SETUP_TOKEN. The
+# operator token MDT_RUNNER_SETUP_TOKEN never reaches a runner: it authorizes operator
+# routes, which an agent with shell access on the runner's host could otherwise call.
 set -euo pipefail
 ROOT="${MDT_DEPLOY_DEST:-$HOME/dev/work-midnalabs/myDevToDos}"
 ROOT="${ROOT/#\~/$HOME}"
@@ -32,7 +33,9 @@ out="$(mktemp "$ROOT/.env.runner.XXXXXX")"
   elif [ -n "${MDT_IMPLEMENTER_SETUP_TOKEN:-}" ]; then
     echo "MDT_IMPLEMENTER_SETUP_TOKEN=$MDT_IMPLEMENTER_SETUP_TOKEN"
   else
-    [ -n "${MDT_RUNNER_SETUP_TOKEN:-}" ] && echo "MDT_RUNNER_SETUP_TOKEN=$MDT_RUNNER_SETUP_TOKEN"
+    rm -f "$out"
+    echo "MDT_IMPLEMENTER_SETUP_TOKEN is not set in $ROOT/.env: add one (openssl rand -hex 16) and render again. The operator token is not given to a runner." >&2
+    exit 1
   fi
 } >"$out"
 chmod 600 "$out"

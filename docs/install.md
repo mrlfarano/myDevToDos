@@ -7,11 +7,12 @@ This document describes the **current** developer and Docker install. The under-
 ```bash
 git clone https://github.com/mrlfarano/myDevToDos.git
 cd myDevToDos
-export MDT_RUNNER_SETUP_TOKEN="$(openssl rand -hex 16)"   # no default; keep it for the commands below
+export MDT_RUNNER_SETUP_TOKEN="$(openssl rand -hex 16)"        # operator secret; no default
+export MDT_IMPLEMENTER_SETUP_TOKEN="$(openssl rand -hex 16)"    # runner registration; no default
 docker compose up --build
 ```
 
-`MDT_RUNNER_SETUP_TOKEN` has no default: Compose refuses to start without it (an `.env` file beside `docker-compose.yml` works too). It authorizes operator routes and lets the runner register. Both ports are published on `127.0.0.1` only.
+Neither secret has a default: Compose refuses to start without both (an `.env` file beside `docker-compose.yml` works too). `MDT_RUNNER_SETUP_TOKEN` authorizes operator routes and reaches the control plane only. `MDT_IMPLEMENTER_SETUP_TOKEN` lets an implementer runner register and reaches the runner only: an agent with shell access on the runner's host could read its parent's environment, so it never holds the operator secret. The `images` job in CI checks the resolved Compose file for exactly that. Both ports are published on `127.0.0.1` only.
 
 | Service | URL |
 | --- | --- |
@@ -30,10 +31,11 @@ Requirements: Node.js 22.19+.
 ```bash
 npm ci
 npm run build
-MDT_RUNNER_SETUP_TOKEN=dev-setup-token npm run dev   # your own value outside a throwaway checkout
+MDT_RUNNER_SETUP_TOKEN=dev-setup-token \
+MDT_IMPLEMENTER_SETUP_TOKEN=dev-implementer-setup-token npm run dev   # your own values outside a throwaway checkout
 ```
 
-Without `MDT_RUNNER_SETUP_TOKEN` the control plane answers 503 on operator routes and the runner cannot register.
+Without `MDT_RUNNER_SETUP_TOKEN` the control plane answers 503 on operator routes. Without `MDT_IMPLEMENTER_SETUP_TOKEN` the runner falls back to `MDT_RUNNER_SETUP_TOKEN` for registration (the rule for a checkout that predates the split; Compose and the Hammer deploy scripts do not use it).
 
 In another terminal:
 
@@ -54,7 +56,7 @@ curl -sS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
 curl -sS http://127.0.0.1:8080/api/v1/runs | jq .   # read-only routes stay public
 ```
 
-With `MDT_RUNNER_SETUP_TOKEN` matching on control plane and runner, the local runner claims queued runs. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter in a git worktree with prepared configuration and a filtered environment, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR with an installation token issued for that run. `MDT_PUBLISH_MODE=gh` on the runner publishes with the signed-in `gh` instead: the operator's explicit choice, never the fallback of a refused token.
+With `MDT_IMPLEMENTER_SETUP_TOKEN` (or, as the fallback, `MDT_RUNNER_SETUP_TOKEN`) matching on control plane and runner, the local runner claims queued runs. CI is part of the gate: without `MDT_REQUIRED_CI_CHECKS` a candidate never passes it, so a local run with synthetic CI (`POST /api/v1/gates/ci`) needs the names, for example `MDT_REQUIRED_CI_CHECKS=ci`. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter in a git worktree with prepared configuration and a filtered environment, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR with an installation token issued for that run. `MDT_PUBLISH_MODE=gh` on the runner publishes with the signed-in `gh` instead: the operator's explicit choice, never the fallback of a refused token.
 
 Register a **reviewer** runner with `MDT_RUNNER_ROLE=reviewer` and `MDT_REVIEWER_SETUP_TOKEN` on both sides (T1.16). Reviewers never receive the implementer's setup token: a reviewer verdict can open the Verify gate, so it must come from a separately registered runner. A reviewer run checks the candidate commit out read-only, receives only the issue criteria and the diff, and ends with one line `VERDICT: PASS` or `VERDICT: FAIL`; a reply without that line leaves the gate closed. Configure the GitHub App per [`docs/github-app.md`](github-app.md) for per-run installation tokens and `mydevtodos/gates` checks. Helper: `./scripts/setup-github-app.sh`.
 
@@ -97,13 +99,13 @@ GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL
 | `RUNNER_PORT` | runner | `8081` |
 | `MDT_HEARTBEAT_MS` | runner | `5000` |
 | `MDT_RUNNER_SETUP_TOKEN` | control plane | none; operator routes fail closed without it. Keep it off runner hosts |
-| `MDT_IMPLEMENTER_SETUP_TOKEN` | control plane, implementer runner | none; implementer registration accepts the operator token only while this is unset |
+| `MDT_IMPLEMENTER_SETUP_TOKEN` | control plane, implementer runner | none; implementer registration accepts the operator token only while this is unset (Compose and the Hammer scripts always set it) |
 | `MDT_REVIEWER_SETUP_TOKEN` | control plane, reviewer runner | none; reviewers cannot register without it |
 | `MDT_PUBLISH_MODE` | implementer runner | `app` (an installation token per run); `gh` publishes with the signed-in `gh` and git credentials of the runner's user |
 | `MDT_DEV_OPEN_REGISTRATION` | control plane | unset; `1` allows implementer registration without a token (development only) |
 | `MDT_RUNNER_LEASE_MS` | control plane | `90000`; a run whose runner misses it is marked failed |
 | `MDT_CI_SYNC_INTERVAL_MS` | control plane | `60000`; how often (ms) CI is re-read from GitHub for items in Verify or Review; `0` turns it off. Each pass also reads the pull request head from GitHub: a new head sends the item back to Verify and queues a new reviewer run |
-| `MDT_REQUIRED_CI_CHECKS` | control plane | unset: checks named `ci` or `verify`; else exact names, comma-separated. A missing name is pending; a skipped, neutral or failed one is a failure; success needs every GitHub Actions suite completed |
+| `MDT_REQUIRED_CI_CHECKS` | control plane | exact names of the checks that must all succeed, comma-separated (`.env.example` names this repository's three). Unset: CI is never a success, so nothing leaves Verify. A missing name is pending; a skipped, neutral or failed one is a failure; success needs every GitHub Actions suite completed and successful; a cached success counts for `MDT_CI_MAX_AGE_MS` (15 minutes) only |
 | `MDT_CI_MAX_AGE_MS` | control plane | `900000`; a cached CI success older than this does not count until GitHub confirms the head again |
 | `MDT_LEASE_SWEEP_INTERVAL_MS` | control plane | `30000`; how often (ms) runs whose runner stopped sending the lease heartbeat are marked failed (`runner_lost`); `0` turns it off |
 | `MDT_BOARD_TOKEN` | control plane | unset; when set, the read routes (`/api/v1/work-items`, `/api/v1/runs`, `/api/v1/runs/:id/events`, the gate view) need `authorization: Bearer <token>`. The web UI sends no token yet |

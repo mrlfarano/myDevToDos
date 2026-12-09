@@ -1,7 +1,7 @@
 # Threat model — PH1 public dogfood
 
-Status: **Draft** pending second reviewer (T0.6 acceptance #2).  
-Use [`threat-model-approval.md`](threat-model-approval.md) on the approval PR.  
+Status: **Draft** pending second reviewer (T0.6 acceptance #2).
+Use [`threat-model-approval.md`](threat-model-approval.md) on the approval PR.
 Public dogfood go/no-go: decision [D-11 / 0012-public-dogfooding](decisions/0012-public-dogfooding.md) references this document.
 
 ## System under test
@@ -88,7 +88,24 @@ What the code enforces today (checked by tests in `packages/control-plane/src/*.
 | Pull request answer that is not the requested pull request, or a check or suite list over 100 pages | `ci.sync_failed`, nothing evaluated | `post-finish-sync.test.ts`, `github-app-api.test.ts` |
 | Actions suite still running, or finished with a job that did not succeed, while every named check concluded | CI pending or failure, never success | `post-finish-sync.test.ts` |
 | Smoke script given a real issue number, or a pull request that is not the fixture | refuses before touching anything (`HOST_ID must be smoke-<16 hex digits>`; the fixture must be an open draft from `smoke/ph1-gate`) | `ph1-gate-api-smoke-remote.sh` |
-| Run result refused by the control plane (403, 404, 413) | kept under `refused/` of the runner's outbox | `outbox.test.ts` |
+| Run result refused by the control plane (403, 404, 413, 409) | kept under `refused/` of the runner's outbox, written through a temporary file and one rename; the directory is per runner name and control plane address; a result over 30 MiB loses its oldest events and says so, an event too large by itself is cut | `outbox.test.ts` |
+| Result delivered after the run's lease ran out | stored as evidence only; run `failed` (`lease_expired`); 409 `run_lease_expired` | `finish-run.test.ts`, `server.test.ts` |
+| Run result with an unknown status | 400 `invalid_payload`, nothing stored | `finish-run.test.ts`, `server.test.ts` |
+| Verdict for a commit or criteria other than the ones its run was assigned | refused, `candidate_mismatch` / `assignment_mismatch` | `verdicts.test.ts` |
+| Verdict whose reviewer run did not succeed, or was assigned another head or digest | not counted by the gate (the verdict row must match its run) | `gates.test.ts` |
+| Second verdict for the same item, head and role through the standalone route | 409 `verdict_exists`; a delivered-again result records a verdict only when none exists | `server.test.ts` |
+| Implementer runner registered with the operator token | only while `MDT_IMPLEMENTER_SETUP_TOKEN` is unset; Compose and the Hammer deploy always set it, and `.env.runner` never contains the operator token | `render-runner-env.test.ts`, CI job `images` (resolved Compose file) |
+| Installation token asked without a served repository or without permissions | refused at the mint; `GITHUB_REPO` unset means no token at all | `github-app-api.test.ts` |
+| Installation token asked by a runner whose run lease ran out | 403 `no_active_run` | "issues no token for a run whose lease has run out" |
+| Reviewer reads the candidate | with a token scoped to Contents read, or without any credential of the runner's user (no system or global git config, no credential helper, no SSH agent); an origin other than the served repository over HTTPS or a repository on the machine is refused before any read | `review.test.ts` ("reads without any credential…", "refuses a remote…") |
+| CI read fails on GitHub (shared resync) | every cached success of a gate item becomes `unknown`, one `ci.sync_failed` event per item | "takes every cached success off the table…" |
+| `MDT_REQUIRED_CI_CHECKS` unset, or a named check absent | CI is never a success (pending), so nothing leaves Verify | `gates.test.ts`, `post-finish-sync.test.ts` |
+| Card link and card number name different pull requests, or a link outside the served repository | failure, no GitHub read | "gives no CI evidence when the card's link and its number name different pull requests" |
+| A GitHub list longer than the page limit | error, not a partial list | `github-app-api.test.ts`, `github-sync.test.ts` |
+| Stale worktree of a dead runner that holds unpublished work (uncommitted changes, or commits beyond its starting point) | kept, reported by the sweep | `review.test.ts` ("keeps the worktree of a dead runner while it holds unpublished work") |
+| Run ends by an exception (session crash, a failed inspection) | unpublished work is kept before the worktree would be removed; a session that throws fails the run with `agent_session_error` on record | `execute-run-implementer.test.ts` |
+| Deploy while a service is still loaded | stops before `data/` is copied; the control plane is started again | `scripts/hammer/deploy.sh` |
+| Smoke scripts | card ids always fresh (`smoke-<16 hex>`), archived only once created; the live mode runs only against the draft fixture in the served repository; the cleanup matches exact smoke names and ids | `ph1-gate-api-smoke-remote.sh`, `cleanup-smoke.sh` |
 | Credential material in the agent environment (`GIT_*`, `SSH_AUTH_SOCK`) | not passed | `review.test.ts` |
 | One failed CI check beside a passed one | failure, not pending | `gates.test.ts` |
 | Manifest callback with unknown `state` | 400, state consumed only on success | "refuses a manifest callback whose state was not recorded…" |
@@ -99,7 +116,7 @@ What the code enforces today (checked by tests in `packages/control-plane/src/*.
 | Verdict on a failed reviewer run | refused, `verdict.refused` event | "records the explicit verdict…" |
 | GitHub refuses the narrowed installation token | `ci.sync_failed` event with the reason, no GitHub read, an accepted run result still answers 200; a runner asking for the token gets 502 `installation_token_refused` | "records a failed token mint…", "answers a refused installation token…" |
 | Caller-supplied CI with the App configured | 409 `ci_ingest_disabled` | "stops taking CI evidence from a caller…" |
-| Container images | built on every pull request; Compose starts without a default token, publishes on loopback, and the stub runner completes a claimed run | CI job `images` |
+| Container images | built on every pull request; Compose starts only with both secrets set, publishes on loopback, the resolved file hands the runner the implementer secret and nothing of the operator's, and the stub runner completes a claimed run | CI job `images` |
 
 ## Residual risk
 

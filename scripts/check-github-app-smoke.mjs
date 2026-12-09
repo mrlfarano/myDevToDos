@@ -4,7 +4,11 @@
  * Usage: npm run build && node scripts/check-github-app-smoke.mjs
  * Strict: REQUIRE_GITHUB_APP=1 exits 1 when env is unset.
  */
-import { createInstallationAccessToken, readGitHubAppConfigFromEnv } from "@mydevtodos/core";
+import {
+  createInstallationAccessToken,
+  readGitHubAppConfigFromEnv,
+  servedRepositoryScope,
+} from "@mydevtodos/core";
 
 const config = readGitHubAppConfigFromEnv();
 if (!config) {
@@ -18,5 +22,11 @@ if (!config) {
   process.exit(0);
 }
 
-const { expiresAt } = await createInstallationAccessToken(config);
+// The check asks for the least a read needs, in one repository: GITHUB_REPO names it.
+// Without that name no token is issued, and the check says so instead of minting one
+// for the whole installation.
+const { expiresAt } = await createInstallationAccessToken(config, {
+  permissions: { contents: "read" },
+  ...servedRepositoryScope(),
+});
 console.log(`check-github-app-smoke: ok (installation token minted, expires ${expiresAt})`);

@@ -26,15 +26,15 @@ if [[ -z "$BASE" || -z "$SETUP" || -z "$REV_SETUP" ]]; then
 fi
 BASE="${BASE%/}"
 LIVE_CI="${MDT_SMOKE_LIVE_CI:-0}"
-# Not an issue number: the id of a real card is never this one.
-HOST_ID="${HOST_ID:-smoke-$(openssl rand -hex 8)}"
-# The smoke only ever touches a card it created itself: its identifiers are random and
-# carry the smoke prefix, so no real issue number can be archived by the cleanup below.
+# Always fresh, never taken from the environment: the id of a real card is never this
+# one, and the smoke only ever touches a card it created itself (CREATED below).
+HOST_ID="smoke-$(openssl rand -hex 8)"
 [[ "$HOST_ID" =~ ^smoke-[0-9a-f]{16}$ ]] || {
   echo "HOST_ID must be smoke-<16 hex digits> (a card the smoke creates); got '$HOST_ID'" >&2
   exit 2
 }
 WORK="github:${HOST_ID}"
+CREATED=0
 REV_TOKEN="$(openssl rand -hex 32)"
 RUNNER_ID=""
 # Without live CI the seeded pull request points outside the served repository: the
@@ -51,25 +51,27 @@ if [ "$LIVE_CI" = "1" ]; then
     echo "MDT_SMOKE_LIVE_CI=1 needs the GitHub CLI (gh), signed in to the repository's account." >&2
     exit 2
   }
-  # gh talks to the served repository when the control plane's variables are at hand,
-  # otherwise to the repository of the working directory.
-  gh_repo=()
-  if [ -n "${GITHUB_OWNER:-}" ] && [ -n "${GITHUB_REPO:-}" ]; then
-    gh_repo=(--repo "${GITHUB_OWNER}/${GITHUB_REPO}")
-  fi
-  PR_NUMBER="${MDT_SMOKE_PR:-$(gh ${gh_repo[@]+"${gh_repo[@]}"} pr list --head smoke/ph1-gate --state open \
+  # The fixture lives in the served repository, and only there: gh is told which.
+  [ -n "${GITHUB_OWNER:-}" ] && [ -n "${GITHUB_REPO:-}" ] || {
+    echo "MDT_SMOKE_LIVE_CI=1 needs GITHUB_OWNER and GITHUB_REPO (the served repository, where the fixture lives)." >&2
+    exit 2
+  }
+  gh_repo=(--repo "${GITHUB_OWNER}/${GITHUB_REPO}")
+  PR_NUMBER="${MDT_SMOKE_PR:-$(gh "${gh_repo[@]}" pr list --head smoke/ph1-gate --state open \
     --json number --jq '.[0].number')}"
   [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || {
     echo "MDT_SMOKE_LIVE_CI=1 needs the smoke fixture: an open draft pull request from smoke/ph1-gate, or MDT_SMOKE_PR=<number>. Found: '${PR_NUMBER}'" >&2
     exit 2
   }
-  pull_request="$(gh ${gh_repo[@]+"${gh_repo[@]}"} pr view "$PR_NUMBER" \
-    --json number,url,headRefOid,headRefName,baseRefName,isDraft)"
-  # Whatever number was given, the smoke runs against the fixture only: a draft pull
-  # request from smoke/ph1-gate, which is never merged.
-  [[ "$(echo "$pull_request" | jq -r .isDraft)" == "true" && \
-     "$(echo "$pull_request" | jq -r .headRefName)" == "smoke/ph1-gate" ]] || {
-    echo "Pull request #$PR_NUMBER is not the smoke fixture (an open draft from smoke/ph1-gate)." >&2
+  pull_request="$(gh "${gh_repo[@]}" pr view "$PR_NUMBER" \
+    --json number,url,headRefOid,headRefName,baseRefName,isDraft,state)"
+  # Whatever number was given, the smoke runs against the fixture only: an open draft
+  # pull request from smoke/ph1-gate in the served repository, which is never merged.
+  [[ "$(echo "$pull_request" | jq -r .state)" == "OPEN" && \
+     "$(echo "$pull_request" | jq -r .isDraft)" == "true" && \
+     "$(echo "$pull_request" | jq -r .headRefName)" == "smoke/ph1-gate" && \
+     "$(echo "$pull_request" | jq -r .url)" == "https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/pull/${PR_NUMBER}" ]] || {
+    echo "Pull request #$PR_NUMBER is not the smoke fixture (an open draft from smoke/ph1-gate in ${GITHUB_OWNER}/${GITHUB_REPO})." >&2
     exit 2
   }
   HEAD_SHA="$(echo "$pull_request" | jq -r .headRefOid)"
@@ -88,9 +90,11 @@ post_issue() { # $1: stage label; operator routes need the setup token
 gate() { json "${BASE}/api/v1/work-items/${WORK}/gate"; }
 
 cleanup() {
-  # Best effort: the smoke's own card (HOST_ID is checked above) leaves the board and
-  # the reviewer identity it registered stops working.
-  curl -s -o /dev/null -X POST "${BASE}/api/v1/work-items/${WORK}/archive" -H "$(operator)" || true
+  # Best effort: the card the smoke created (only once the seed succeeded) leaves the
+  # board, and the reviewer identity it registered stops working.
+  if [ "$CREATED" = 1 ]; then
+    curl -s -o /dev/null -X POST "${BASE}/api/v1/work-items/${WORK}/archive" -H "$(operator)" || true
+  fi
   if [ -n "$RUNNER_ID" ]; then
     curl -s -o /dev/null -X DELETE "${BASE}/api/v1/runners/${RUNNER_ID}" -H "$(operator)" || true
   fi
@@ -105,9 +109,11 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/v1/integrati
   -d "{\"host\":\"github\",\"hostId\":\"${HOST_ID}\",\"title\":\"no auth\",\"body\":\"x\",\"labels\":[\"agent:delegate\",\"stage:build\"]}")"
 [[ "$code" == "401" ]] || { echo "anonymous issue ingest answered ${code}, expected 401" >&2; exit 1; }
 
-# Seed the pull request row that an implementer run would have created (T1.8).
+# Seed the pull request row that an implementer run would have created (T1.8). From
+# here on the card exists and is the smoke's to clean up.
 json -X POST "${BASE}/api/v1/smoke/pull-request" -H "$(operator)" \
   -d "{\"workItemId\":\"${WORK}\",\"number\":${PR_NUMBER},\"url\":\"${PR_URL}\",\"headSha\":\"${HEAD_SHA}\",\"branch\":\"${PR_BRANCH}\",\"base\":\"main\"}" >/dev/null
+CREATED=1
 
 post_issue stage:verify >/dev/null
 

@@ -44,6 +44,7 @@ Each token is asked for only what its caller needs (`TOKEN_PERMISSIONS` in `pack
 | A runner executing a reviewer run | Contents read, Pull requests read |
 | A runner executing an implementer run | Contents write, Pull requests write |
 | The control plane (gate check, CI and pull request reads) | Checks write, Contents read, Pull requests read |
+| `scripts/check-github-app-smoke.mjs` and the Hammer `installation-token-smoke.sh` (a read of the served repository) | Contents read |
 
 An App created before this change has no Issues permission. Add **Issues: Read-only** under App settings → Repository permissions before using the App for the issue sync: the dogfood App `mydevtodos` (App ID 6124975) was created without it. The manifest asks for it from the start.
 
@@ -55,7 +56,7 @@ An App created before this change has no Issues permission. Add **Issues: Read-o
 2. Convert within one hour: `./scripts/convert-github-app-manifest.sh <code>` writes `github-app.env` (mode 0600, not committed). With `MDT_GITHUB_APP_AUTO_CONVERT=1` and `MDT_REPO_ROOT` set, the callback runs it, but only when the returned `state` matches the recorded one.
 3. Install the app on the dogfood repository and set `GITHUB_APP_INSTALLATION_ID` in that file.
 4. Merge onto the control plane: `./scripts/hammer/merge-env-file.sh ./github-app.env` (Hammer) or `./scripts/apply-github-app-env-coolify.sh ./github-app.env` plus Coolify `manage_env`, then restart or redeploy.
-5. Verify: `EXPECT_INSTALLATION_TOKEN=200 npm run verify:ph1:live` (or Hammer `installation-token-smoke.sh`).
+5. Verify: `MDT_DEPLOY_HOST=hammer EXPECT_INSTALLATION_TOKEN=200 scripts/hammer/installation-token-smoke.sh`, or `npm run verify:ph1:live` against the public URL (its app-check step expects 200 once the App is configured).
 
 What GitHub required on Dec 9, 2026:
 

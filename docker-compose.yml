@@ -10,9 +10,12 @@ services:
     environment:
       SQLITE_PATH: /data/mydevtodos.sqlite
       STATIC_ROOT: /app/packages/web/dist
-      # There is no default: Compose refuses to start without this value. Generate one
-      # with `openssl rand -hex 16`; the same value must reach the runner.
+      # Two secrets, no defaults (Compose refuses to start without them; generate each
+      # with `openssl rand -hex 16`). The operator token authorizes operator routes and
+      # stays in this service. The implementer token only lets an implementer runner
+      # register; it is the one the runner service receives.
       MDT_RUNNER_SETUP_TOKEN: ${MDT_RUNNER_SETUP_TOKEN:?set MDT_RUNNER_SETUP_TOKEN (openssl rand -hex 16) in the environment or an .env file}
+      MDT_IMPLEMENTER_SETUP_TOKEN: ${MDT_IMPLEMENTER_SETUP_TOKEN:?set MDT_IMPLEMENTER_SETUP_TOKEN (openssl rand -hex 16) in the environment or an .env file}
     volumes:
       - mdt-data:/data
     healthcheck:
@@ -32,7 +35,7 @@ services:
       MDT_CONTROL_PLANE_URL: http://control-plane:8080
       RUNNER_PORT: "8081"
       MDT_RUNNER_NAME: compose-runner
-      MDT_RUNNER_SETUP_TOKEN: ${MDT_RUNNER_SETUP_TOKEN:?set MDT_RUNNER_SETUP_TOKEN (openssl rand -hex 16) in the environment or an .env file}
+      MDT_IMPLEMENTER_SETUP_TOKEN: ${MDT_IMPLEMENTER_SETUP_TOKEN:?set MDT_IMPLEMENTER_SETUP_TOKEN (openssl rand -hex 16) in the environment or an .env file}
       # The image ships no agent runtime. Stub mode completes runs without one, so the
       # stack can be checked end to end; unset it and mount a runtime for real runs.
       MDT_RUNNER_STUB: ${MDT_RUNNER_STUB:-1}

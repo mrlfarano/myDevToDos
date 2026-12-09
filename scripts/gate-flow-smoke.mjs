@@ -69,13 +69,15 @@ storage.db
   )
   .run(id);
 recordCiStatus(storage, id, "deadbeef", "success");
-// A verdict counts only when it came from a reviewer run that succeeded.
+// A verdict counts only when it came from a reviewer run that succeeded on that
+// head, with the criteria the card authorizes at that moment.
 storage.db
   .prepare(
-    `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, created_at, updated_at)
-     VALUES ('run-smoke', ?, 'verify', 'smoke:verify:deadbeef', 'reviewer', 'succeeded', datetime('now'), datetime('now'))`,
+    `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, head_sha, criteria_sha256, created_at, updated_at)
+     VALUES ('run-smoke', ?, 'verify', 'smoke:verify:deadbeef', 'reviewer', 'succeeded', 'deadbeef',
+             (SELECT delegate_body_sha256 FROM work_items WHERE id = ?), datetime('now'), datetime('now'))`,
   )
-  .run(id);
+  .run(id, id);
 recordVerdict(
   storage,
   id,
