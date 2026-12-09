@@ -61,7 +61,8 @@ with `docker/control-plane.Dockerfile`, and set:
 | `SQLITE_PATH` | `/data/mydevtodos.sqlite` | Keeps the data on the volume. |
 | `STATIC_ROOT` | `/app/packages/web/dist` | Serves the web app. |
 | `MDT_RUNNER_SETUP_TOKEN` | `openssl rand -hex 32` | Operator routes. Without it these routes answer 503. Keep it off runner hosts. |
-| `MDT_IMPLEMENTER_SETUP_TOKEN` | `openssl rand -hex 32`, or unset | Implementer runner registration without the operator token. While it is unset, registration accepts the operator token. |
+| `MDT_IMPLEMENTER_SETUP_TOKEN` | `openssl rand -hex 32` | Implementer runner registration without the operator token. Set it: while it is unset, registration accepts the operator token. |
+| `MDT_REQUIRED_CI_CHECKS` | `"verify (22),verify (24),Container images and Compose smoke"` (this repository's three) | The names the Verify gate requires. Unset, CI is never a success and nothing leaves Verify. |
 | `MDT_REVIEWER_SETUP_TOKEN` | `openssl rand -hex 32`, different from the one above | Reviewer runner registration. Without it reviewers cannot register and no item passes Verify. |
 | `GITHUB_OWNER`, `GITHUB_REPO` | `mrlfarano`, `myDevToDos` (or your fork's owner and name) | Reading CI for pull requests of this repository; gate checks only for them. |
 | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY` | From [github-app.md](github-app.md) | Reading check runs through the App and publishing the `mydevtodos/gates` check. Without the App, set `GITHUB_TOKEN` to a token that can read check runs instead. |
@@ -73,21 +74,35 @@ request head are re-read for items in Verify or Review. Webhooks are not built
 yet, so without these reads the gate does not open.
 
 Add a **persistent volume** mounted at `/data`, and set the health check path to
-`/health`. (This can also be done via the Coolify MCP `create_application` tool or
-`POST /api/v1/applications`.)
+`/health`. (This can also be done through the API: `POST /api/v1/applications/public`
+for a public repository, `POST /api/v1/applications/private-github-app` for a private
+one, or the Coolify MCP `create_application` tool.)
 
-**Turn Auto Deploy off before Coolify can see a push.** A new application has
-Auto Deploy on, and Coolify's own git webhook deploys every push it sees, whatever
-CI says, from the moment the application's webhook exists. The workflow sets Auto
-Deploy off before each of its deployments, but it runs only after the first green
-CI run on `main`: until then that webhook is the only thing that deploys. So turn
-it off when you create the application, before you connect the repository's
-webhook:
+**Turn Auto Deploy off, and leave every other deploy path alone, until the first
+green workflow run has verified the pin.** Before that first run no commit is
+pinned: a deployment started by anything other than the workflow deploys whatever
+`HEAD` of the branch is at that moment, tested or not. That is Coolify's own git
+webhook (a new application has Auto Deploy on, and the webhook deploys every push
+it sees from the moment it exists), the dashboard's **Deploy** button and the
+Redeploy and Rollback actions, the MCP Deploy tool, and the deploy on application
+creation. So:
+
+- Leave immediate deploy off when you create the application (no **Deploy** after
+  creation; `instant_deploy` false through the API).
+- Turn Auto Deploy off before you connect the repository's webhook, and do not use
+  the dashboard's deploy actions or the MCP Deploy tool until the first green
+  workflow run on `main` has pinned a commit (step 7 shows how to check the pin).
+- Previews are outside this guarantee: a preview deployment (Coolify's **Preview
+  Deployments**, a separate switch that is off by default) deploys the pull
+  request's commit, which no CI run on `main` has verified. Leave it off, or accept
+  that previews run untested commits.
+
+Auto Deploy:
 
 - In the dashboard: application → **Advanced** → Auto Deploy off.
-- Through the API: `POST /api/v1/applications` takes
-  `"is_auto_deploy_enabled": false`; for an existing application,
-  `PATCH /api/v1/applications/{uuid}` with `{"is_auto_deploy_enabled": false}`.
+- Through the API: the create call takes `"is_auto_deploy_enabled": false`; for an
+  existing application, `PATCH /api/v1/applications/{uuid}` with
+  `{"is_auto_deploy_enabled": false}`.
 - Check it, with the API token of step 2 and the UUID of step 3:
 
   ```
