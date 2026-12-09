@@ -30,15 +30,23 @@ type Owner = {
   startedAt: string;
   /** The repository the worktree belongs to: only that repository's runner sweeps it. */
   repoRoot?: string;
+  /** The commit the worktree started from; commits on top of it are unpublished work. */
+  baseSha?: string;
 };
 
-async function writeOwner(parent: string, runId: string | null, repoRoot: string): Promise<void> {
+async function writeOwner(
+  parent: string,
+  runId: string | null,
+  repoRoot: string,
+  baseSha?: string,
+): Promise<void> {
   // The worktree name is written for a person reading the file; the sweep never reads it.
   const owner: Owner & { worktree: string } = {
     pid: process.pid,
     runId,
     startedAt: new Date().toISOString(),
     repoRoot,
+    baseSha,
     worktree: WORKTREE_DIR,
   };
   await writeFile(join(parent, OWNER_FILE), JSON.stringify(owner), "utf8");
@@ -62,18 +70,20 @@ export async function createRunWorkspace(
   const parent = await mkdtemp(join(tmpdir(), WORKTREE_PREFIX));
   const branch = `mdt/${itemId.replace(/[^a-zA-Z0-9_-]+/g, "-")}/${runId.slice(0, 8)}`;
   const worktreePath = join(parent, WORKTREE_DIR);
+  // The commit the worktree started from: everything on top of it is the agent's work.
+  let baseSha = "";
   try {
     await execFileAsync("git", ["worktree", "add", "-B", branch, worktreePath, "HEAD"], {
       cwd: repoRoot,
     });
-    await writeOwner(parent, runId, repoRoot);
+    const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: worktreePath });
+    baseSha = stdout.trim();
+    await writeOwner(parent, runId, repoRoot, baseSha);
   } catch (error) {
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
-  // The commit the worktree started from: everything on top of it is the agent's work.
-  const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: worktreePath });
-  return { path: worktreePath, branch, baseSha: stdout.trim() };
+  return { path: worktreePath, branch, baseSha };
 }
 
 /**
@@ -151,6 +161,7 @@ async function readOwner(parent: string): Promise<Owner | null> {
           runId: parsed.runId ?? null,
           startedAt: parsed.startedAt ?? "",
           repoRoot: typeof parsed.repoRoot === "string" ? parsed.repoRoot : undefined,
+          baseSha: typeof parsed.baseSha === "string" ? parsed.baseSha : undefined,
         }
       : null;
   } catch {
@@ -165,6 +176,41 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /**
+ * Why a worktree holds work nobody has published, or null when it holds none: no
+ * uncommitted change and no commit beyond the one it started from. The starting commit
+ * is the one in the owner file, or, for owner files written before it was recorded,
+ * the commit the repository itself is at.
+ */
+async function unpublishedWork(
+  worktreePath: string,
+  repoRoot: string,
+  baseSha: string | undefined,
+): Promise<string | null> {
+  const git = async (cwd: string, args: string[]) =>
+    (await execFileAsync("git", args, { cwd })).stdout.trim();
+  // The runner's own configuration is not the agent's work.
+  const status = await git(worktreePath, [
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+    "--",
+    ".",
+    ":(exclude).claude",
+    ":(exclude).mcp.json",
+    ":(exclude).codex",
+    ":(exclude).agents",
+  ]).catch(() => null);
+  if (status === null) return "its state cannot be read";
+  if (status.length > 0) return "it has uncommitted changes";
+  const base = baseSha ?? (await git(repoRoot, ["rev-parse", "HEAD"]).catch(() => null)) ?? null;
+  if (!base) return "its starting commit is unknown";
+  const ahead = await git(worktreePath, ["rev-list", "--count", `${base}..HEAD`]).catch(() => null);
+  if (ahead === null) return "its commits cannot be read";
+  if (Number(ahead) > 0) return "it has commits beyond its starting point";
+  return null;
+}
+
+/**
  * Removes worktrees left behind by runs whose runner died (T1.7 acceptance: a sweep on
  * runner start). Only state that this runner provably owns is touched: a directory with
  * the exact prefix the runner creates, an owner file it wrote, an owner process that is
@@ -175,6 +221,7 @@ export async function sweepStaleWorkspaces(
   repoRoot: string,
   maxAgeMs: number = STALE_WORKSPACE_MS,
   now: number = Date.now(),
+  onKeep?: (path: string, reason: string) => void,
 ): Promise<string[]> {
   const entries = await readdir(tmpdir()).catch(() => [] as string[]);
   const removed: string[] = [];
@@ -194,6 +241,13 @@ export async function sweepStaleWorkspaces(
     const info = await stat(parent).catch(() => null);
     if (!info || now - info.mtimeMs < maxAgeMs) continue;
     if (pidAlive(owner.pid)) continue;
+    // Ownership is not consent to discard what is inside. A worktree with uncommitted
+    // changes, or with commits nobody published, holds work: it stays for a person.
+    const reason = await unpublishedWork(path, repoRoot, owner.baseSha);
+    if (reason) {
+      onKeep?.(path, reason);
+      continue;
+    }
     await execFileAsync("chmod", ["-R", "u+w", path]).catch(() => undefined);
     await execFileAsync("git", ["worktree", "remove", "--force", path], {
       cwd: repoRoot,

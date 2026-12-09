@@ -8,7 +8,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 // The agent session is replaced: it writes one file when told to, commits runner
 // configuration as an agent might, or nothing at all.
-const session = vi.hoisted(() => ({ writes: false, commitsOverlay: false, keepFails: false }));
+const session = vi.hoisted(() => ({
+  writes: false,
+  commitsOverlay: false,
+  keepFails: false,
+  throws: false,
+}));
 vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@mydevtodos/adapters-claude")>();
   return {
@@ -24,6 +29,7 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
         await git("git", [...agent, "add", "-A"], { cwd: options.cwd });
         await git("git", [...agent, "commit", "-q", "-m", "agent"], { cwd: options.cwd });
       }
+      if (session.throws) throw new Error("claude: command not found");
       return {
         events: [],
         exitCode: 0,
@@ -65,6 +71,7 @@ beforeEach(() => {
   session.writes = false;
   session.commitsOverlay = false;
   session.keepFails = false;
+  session.throws = false;
 });
 
 afterEach(async () => {
@@ -198,4 +205,26 @@ it("keeps the worktree even when its keep file cannot be written", async () => {
       ),
     ),
   ).toBe(true);
+});
+
+it("fails the run with the reason on record, and keeps the work, when the session itself throws", async () => {
+  session.writes = true;
+  session.throws = true;
+  removed.length = 0;
+  process.env.MDT_REPO_ROOT = await makeRepo();
+
+  const result = await executeRun(assignment("run-66666666"), "runner-token");
+
+  expect(result.status).toBe("failed");
+  expect(result.workspacePath).not.toBeNull();
+  expect(existsSync(result.workspacePath as string)).toBe(true);
+  expect(existsSync(join(dirname(result.workspacePath as string), "keep"))).toBe(true);
+  expect(removed).toHaveLength(0);
+  const errors = result.events.filter((event) => event.eventType === "error");
+  expect(errors).toHaveLength(1);
+  expect(errors[0].payload).toMatchObject({
+    reason: "agent_session_error",
+    workspaceKept: true,
+  });
+  expect(JSON.stringify(errors[0].payload)).toContain("command not found");
 });

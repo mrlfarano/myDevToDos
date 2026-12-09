@@ -46,7 +46,7 @@ it("keeps a refused result for the record and delivers the rest one runner at a 
   const dir = join(
     outbox,
     `runner-one-${createHash("sha256")
-      .update(process.env.MDT_CONTROL_PLANE_URL ?? "")
+      .update(`runner one\n${process.env.MDT_CONTROL_PLANE_URL ?? ""}`)
       .digest("hex")
       .slice(0, 12)}`,
   );
@@ -120,6 +120,21 @@ it("trims a result that is too large to deliver from its oldest events and says 
     status: "succeeded",
     events: events.slice(0, 2),
   });
+});
+
+it("cuts the one event that is over the limit by itself, and says so", () => {
+  const events = [
+    { eventType: "message", payload: { index: 0, text: "y".repeat(40 * 1024 * 1024) } },
+  ];
+  const body = fitResultBody({ status: "succeeded", events });
+  expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThan(2000);
+  expect(body.eventsDropped).toBe(1);
+  expect(body.events).toEqual([
+    {
+      eventType: "run.events_truncated",
+      payload: { message: expect.stringContaining("did not fit"), dropped: 1 },
+    },
+  ]);
 });
 
 it("accepts only the two publish modes", () => {

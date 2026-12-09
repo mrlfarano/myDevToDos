@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import type { RunCandidate } from "@mydevtodos/core";
 import { buildAgentEnv } from "./agent-env.js";
-import { gitAuthEnv } from "./github-publish.js";
+import { anonymousGitEnv, gitAuthEnv, NO_CREDENTIAL_ARGS } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
 import { writePreparedClaudeConfig } from "./prepared-settings.js";
 import {
@@ -19,12 +20,43 @@ import { createDetachedWorktree, lockWorktree, removeDetachedWorktree } from "./
 const execFileAsync = promisify(execFile);
 
 async function git(repoRoot: string, args: string[], token: string | null): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
+  // Without a token the command carries no credential at all: it reads what an
+  // anonymous reader of the repository reads, or nothing.
+  const { stdout } = await execFileAsync("git", token ? args : [...NO_CREDENTIAL_ARGS, ...args], {
     cwd: repoRoot,
-    env: gitAuthEnv(token),
+    env: token ? gitAuthEnv(token) : anonymousGitEnv(),
     maxBuffer: 64 * 1024 * 1024,
   });
   return stdout;
+}
+
+/**
+ * The candidate is read from the repository the control plane serves, over HTTPS, or
+ * from a repository on this machine. A remote reached through SSH, or on another
+ * host, would answer to the runner user's own credentials: the review is refused.
+ */
+async function assertReadableOrigin(repoRoot: string, token: string | null): Promise<void> {
+  const origin = (await git(repoRoot, ["remote", "get-url", "origin"], token).catch(() => ""))
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\.git$/, "");
+  const host = process.env.GITHUB_HOST ?? "github.com";
+  const owner = process.env.GITHUB_OWNER?.trim();
+  const repo = process.env.GITHUB_REPO?.trim();
+  const served = owner && repo ? `https://${host}/${owner}/${repo}` : null;
+  const localPath = origin.replace(/^file:\/\//, "");
+  const local =
+    origin.length > 0 &&
+    (/^file:\/\//.test(origin) || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(origin)) &&
+    !/^[^/\\@]+@[^/\\]+:/.test(origin) &&
+    existsSync(localPath);
+  if (served && origin === served) return;
+  if (local) return;
+  throw new CandidateUnavailableError(
+    `origin is ${origin || "not set"}; the review reads the served repository over HTTPS (${
+      served ?? "GITHUB_OWNER and GITHUB_REPO are not set on this runner"
+    }) or a repository on this machine, never a remote that answers to this user's own credentials. No review.`,
+  );
 }
 
 export type CandidateCheckout = {
@@ -53,6 +85,7 @@ export async function prepareCandidate(
   candidate: RunCandidate,
   token: string | null,
 ): Promise<CandidateCheckout> {
+  await assertReadableOrigin(repoRoot, token);
   const refs = [
     ...(candidate.branch ? [candidate.branch] : []),
     ...(candidate.pullRequestNumber ? [`pull/${candidate.pullRequestNumber}/head`] : []),

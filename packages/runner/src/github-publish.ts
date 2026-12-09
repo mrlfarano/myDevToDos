@@ -1,8 +1,35 @@
 import { execFile } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { createDraftPullRequest } from "@mydevtodos/core";
+import { buildAgentEnv } from "./agent-env.js";
 
 const execFileAsync = promisify(execFile);
+
+let anonymousHome: string | null = null;
+/**
+ * Git environment that carries no credential at all: no configuration of the user or
+ * of the system, no credential helper, no agent socket, and an SSH that cannot answer.
+ * What Git reads with it is what the repository gives an anonymous reader.
+ */
+export function anonymousGitEnv(): NodeJS.ProcessEnv {
+  anonymousHome ??= mkdtempSync(join(tmpdir(), "mdt-anonymous-home-"));
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? "",
+    HOME: anonymousHome,
+    LANG: process.env.LANG ?? "C",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_SSH_COMMAND: "false",
+  };
+  if (process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
+  return env;
+}
+/** Git arguments that leave no room for a credential helper. */
+export const NO_CREDENTIAL_ARGS = ["-c", "credential.helper="];
 
 /** Base branch of draft pull requests; the dogfood runs on a branch other than main. */
 export function prBaseBranch(): string {
@@ -15,7 +42,10 @@ export function prBaseBranch(): string {
  * error message.
  */
 export function gitAuthEnv(token?: string | null): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  // The runner's own Git and SSH configuration never travels with a command of the
+  // runner: what an agent is not given (a socket, a Git variable of the harness) is
+  // not given to Git either.
+  const env: NodeJS.ProcessEnv = buildAgentEnv(process.env, { GIT_TERMINAL_PROMPT: "0" });
   if (token) {
     const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
     env.GIT_CONFIG_COUNT = "1";

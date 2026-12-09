@@ -6,7 +6,8 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { commitAgentChanges, overlayFilesInDiff } from "./agent-commit.js";
 import { buildAgentEnv } from "./execute-run.js";
-import { gitAuthEnv, prBaseBranch } from "./github-publish.js";
+import { anonymousGitEnv, gitAuthEnv, prBaseBranch } from "./github-publish.js";
+import { prepareCandidate } from "./review-candidate.js";
 import { buildReviewPrompt, parseVerdict } from "./review-prompt.js";
 import { createRunWorkspace, keepWorkspace, sweepStaleWorkspaces } from "./workspace.js";
 
@@ -139,6 +140,53 @@ describe("git authentication", () => {
     }
   });
 
+  it("carries no Git or SSH configuration of the runner's user, token or not", () => {
+    const names = [
+      "GIT_CONFIG_COUNT",
+      "GIT_CONFIG_KEY_0",
+      "GIT_CONFIG_VALUE_0",
+      "GIT_ASKPASS",
+      "SSH_AUTH_SOCK",
+    ];
+    const saved = names.map((name) => [name, process.env[name]] as const);
+    Object.assign(process.env, {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "credential.helper",
+      GIT_CONFIG_VALUE_0: "store",
+      GIT_ASKPASS: "/bin/true",
+      SSH_AUTH_SOCK: "/run/user/1000/keyring/ssh",
+    });
+    try {
+      const anonymous = gitAuthEnv(null);
+      for (const name of names) expect(anonymous[name], name).toBeUndefined();
+      // With a token exactly one Git variable travels: the one that carries it, never
+      // the credential helper the runner inherited.
+      const withToken = gitAuthEnv("ghs_exampletoken");
+      expect(withToken.GIT_CONFIG_COUNT).toBe("1");
+      expect(withToken.GIT_CONFIG_KEY_0).toBe("http.extraHeader");
+      expect(withToken.GIT_ASKPASS).toBeUndefined();
+      expect(withToken.SSH_AUTH_SOCK).toBeUndefined();
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  it("reads without any credential of the user when there is no token", () => {
+    const env = anonymousGitEnv();
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(env.GIT_CONFIG_GLOBAL).toBe("/dev/null");
+    expect(env.GIT_SSH_COMMAND).toBe("false");
+    expect(env.SSH_AUTH_SOCK).toBeUndefined();
+    expect(env.GIT_CONFIG_COUNT).toBeUndefined();
+    // No home directory of the user: no ~/.gitconfig, no ~/.git-credentials, no keys.
+    expect(env.HOME).not.toBe(process.env.HOME);
+    expect(env.HOME).toBeTruthy();
+  });
+
   it("uses the configured pull request base and defaults to main", () => {
     const previous = process.env.MDT_PR_BASE;
     delete process.env.MDT_PR_BASE;
@@ -244,6 +292,112 @@ describe("stale workspace sweep", () => {
     expect(listed.stdout).toContain(unattributed.path);
     expect(listed.stdout).not.toContain(old.path);
     await rm(foreign, { recursive: true, force: true });
+  });
+
+  it("keeps the worktree of a dead runner while it holds unpublished work", async () => {
+    const repo = await makeRepo();
+    const dirty = await createRunWorkspace(repo, "run-66666666", "github:6");
+    const committed = await createRunWorkspace(repo, "run-77777777", "github:7");
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid as number;
+    const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const die = async (parent: string) => {
+      const file = join(parent, "owner.json");
+      const owner = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+      await writeFile(file, JSON.stringify({ ...owner, pid: dead }));
+      await utimes(parent, hourAgo, hourAgo);
+    };
+    // The agent left an uncommitted edit in one worktree, a commit in the other.
+    await writeFile(join(dirty.path, "wip.ts"), "export const wip = true;\n");
+    await writeFile(join(committed.path, "feature.ts"), "export const answer = 42;\n");
+    await execFileAsync("git", ["add", "feature.ts"], { cwd: committed.path });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "-q", "-m", "wip"],
+      { cwd: committed.path },
+    );
+    await die(dirname(dirty.path));
+    await die(dirname(committed.path));
+
+    const held: string[] = [];
+    expect(
+      await sweepStaleWorkspaces(repo, 60 * 60 * 1000, Date.now(), (path, reason) =>
+        held.push(`${path}: ${reason}`),
+      ),
+    ).toEqual([]);
+    expect(held).toHaveLength(2);
+    expect(held.join("\n")).toContain("it has uncommitted changes");
+    expect(held.join("\n")).toContain("it has commits beyond its starting point");
+    for (const path of [dirty.path, committed.path]) {
+      expect((await stat(path)).isDirectory()).toBe(true);
+    }
+
+    // Once the work is gone, the worktree is what the sweep takes.
+    await rm(join(dirty.path, "wip.ts"));
+    await execFileAsync("git", ["reset", "-q", "--hard", "HEAD~1"], { cwd: committed.path });
+    held.length = 0;
+    expect(
+      await sweepStaleWorkspaces(repo, 60 * 60 * 1000, Date.now(), (path) => held.push(path)),
+    ).toEqual([dirty.path, committed.path].sort());
+    expect(held).toEqual([]);
+  });
+});
+
+/** The message of a refused candidate preparation. */
+async function failure(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+  } catch (error) {
+    return (error as Error).message;
+  }
+  throw new Error("expected the candidate preparation to be refused");
+}
+
+describe("candidate origin", () => {
+  afterEach(async () => {
+    for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+    for (const name of ["GITHUB_OWNER", "GITHUB_REPO"]) delete process.env[name];
+  });
+
+  it("refuses a remote that answers to the runner user's own credentials", async () => {
+    const repo = await makeRepo();
+    await execFileAsync("git", ["remote", "add", "origin", "git@github.com:org/repo.git"], {
+      cwd: repo,
+    });
+    process.env.GITHUB_OWNER = "org";
+    process.env.GITHUB_REPO = "repo";
+    await expect(prepareCandidate(repo, candidate, null)).rejects.toThrow(
+      "never a remote that answers to this user's own credentials",
+    );
+    // Another host over HTTPS is not the served repository either.
+    await execFileAsync(
+      "git",
+      ["remote", "set-url", "origin", "https://example.com/org/repo.git"],
+      {
+        cwd: repo,
+      },
+    );
+    await expect(prepareCandidate(repo, candidate, null)).rejects.toThrow(
+      "never a remote that answers to this user's own credentials",
+    );
+    // The served repository over HTTPS passes the check (the candidate commit is
+    // simply not there, which is the next refusal).
+    await execFileAsync("git", ["remote", "set-url", "origin", "https://github.com/org/repo"], {
+      cwd: repo,
+    });
+    expect(await failure(prepareCandidate(repo, candidate, null))).not.toContain("own credentials");
+  });
+
+  it("reads a repository on this machine, with or without a served repository named", async () => {
+    const upstream = await makeRepo();
+    const repo = await makeRepo();
+    await execFileAsync("git", ["remote", "add", "origin", upstream], { cwd: repo });
+    delete process.env.GITHUB_OWNER;
+    expect(await failure(prepareCandidate(repo, candidate, null))).not.toContain("own credentials");
+    // A local checkout keeps passing the check when the control plane names a
+    // repository on GitHub: its files are on this machine; no credential reaches them.
+    process.env.GITHUB_OWNER = "org";
+    process.env.GITHUB_REPO = "repo";
+    expect(await failure(prepareCandidate(repo, candidate, null))).not.toContain("own credentials");
   });
 });
 

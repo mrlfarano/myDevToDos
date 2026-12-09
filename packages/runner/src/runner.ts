@@ -44,12 +44,14 @@ const STUB_RUNS = process.env.MDT_RUNNER_STUB === "1";
  * control plane has not taken yet stays in the directory and is delivered again on the
  * next tick, before the runner takes new work. The directory belongs to one runner
  * identity at one control plane: runners sharing a machine, or one name against two
- * control planes, never deliver each other's results.
+ * control planes, never deliver each other's results. The digest covers the name as
+ * given and the control plane's address, so two names that read alike after the
+ * characters unsafe for a directory are replaced still get two directories.
  */
 const OUTBOX_DIR = join(
   process.env.MDT_RUNNER_OUTBOX ?? join(tmpdir(), "mydevtodos-runner-outbox"),
   `${RUNNER_NAME.replace(/[^A-Za-z0-9_.-]+/g, "-") || "runner"}-${createHash("sha256")
-    .update(CONTROL_PLANE_URL)
+    .update(`${RUNNER_NAME}\n${CONTROL_PLANE_URL}`)
     .digest("hex")
     .slice(0, 12)}`,
 );
@@ -319,6 +321,24 @@ export function fitResultBody(body: Record<string, unknown>): Record<string, unk
     dropped = Math.min(events.length - 1, dropped + Math.max(1, Math.ceil(events.length / 8)));
     fitted = { ...body, events: events.slice(dropped), eventsDropped: dropped };
   }
+  if (Buffer.byteLength(JSON.stringify(fitted)) > MAX_RESULT_BYTES) {
+    // One event alone is over the limit. Its content cannot be delivered; what says
+    // so is small, and the run still gets its completion.
+    const last = events[events.length - 1];
+    fitted = {
+      ...body,
+      events: [
+        {
+          eventType: "run.events_truncated",
+          payload: {
+            message: `the last ${dropped + 1} events did not fit in ${MAX_RESULT_BYTES} bytes; the last one was cut (${Buffer.byteLength(JSON.stringify(last ?? null))} bytes)`,
+            dropped: dropped + 1,
+          },
+        },
+      ],
+      eventsDropped: events.length,
+    };
+  }
   return fitted;
 }
 
@@ -447,8 +467,16 @@ async function main() {
       );
     }
     const repoRoot = process.env.MDT_REPO_ROOT ?? process.cwd();
-    const swept = await sweepStaleWorkspaces(repoRoot).catch(() => [] as string[]);
+    const held: string[] = [];
+    const swept = await sweepStaleWorkspaces(repoRoot, undefined, undefined, (path, reason) =>
+      held.push(`${path} (${reason})`),
+    ).catch(() => [] as string[]);
     if (swept.length > 0) console.log(`removed ${swept.length} stale run workspace(s)`);
+    if (held.length > 0) {
+      console.warn(
+        `kept ${held.length} stale run workspace(s) that hold unpublished work: ${held.join("; ")}`,
+      );
+    }
   }
   await heartbeatOnce();
   // Claims never overlap: the next tick starts after the previous claim has finished.

@@ -122,12 +122,12 @@ export async function executeRun(
     }
     const minted = await fetchInstallationToken(runnerToken);
     if ("error" in minted) {
-      // The reviewer reads the candidate from the repository; a token is only for
-      // reading GitHub, so the review goes on without it and the reason is on record.
+      // Without a token the candidate is read as an anonymous reader reads a public
+      // repository, or not at all: never with a credential of the runner's user.
       events.push({
         eventType: "error",
         payload: {
-          message: `installation token not issued for the review (${minted.error}); GitHub is read without it`,
+          message: `installation token not issued for the review (${minted.error}); the candidate is read without any credential, as a public repository allows or not at all`,
           reason: "installation_token_refused",
         },
       });
@@ -170,60 +170,100 @@ export async function executeRun(
 
   let workspace: Awaited<ReturnType<typeof createRunWorkspace>> | null = null;
   let kept = false;
+  let published = false;
+  // Nothing the agent wrote is deleted unpublished. A worktree that holds changes on
+  // top of the commit it started from is kept, whatever ended the run, until a person
+  // removes its keep file.
+  const keepUnpublished = async (reason: string, message: string): Promise<boolean> => {
+    if (!workspace || !(await hasUnpublishedChanges(workspace.path, workspace.baseSha))) {
+      return false;
+    }
+    // The intent to keep is what protects the work. A keep file that could not be
+    // written (read-only parent, full disk) must not hand the worktree to cleanup;
+    // the sweep keeps it as long as it holds unpublished work, and says so.
+    let unmarked: string | null = null;
+    await keepWorkspace(workspace.path, `${reason}: ${message}`).catch((error: unknown) => {
+      unmarked = describe(error);
+    });
+    kept = true;
+    if (unmarked) {
+      events.push({
+        eventType: "error",
+        payload: {
+          message: `the worktree ${workspace.path} is kept, but its keep file could not be written (${unmarked}); the sweep keeps it while it holds unpublished work`,
+        },
+      });
+    }
+    return kept;
+  };
+  // The run ended without deciding what to do with the work (an exception left the
+  // path above): the worktree stays when it holds unpublished work, and also when
+  // that cannot be established.
+  const preserveOnUncertainty = async (): Promise<void> => {
+    if (!workspace || kept || published) return;
+    let unpublished: boolean;
+    try {
+      unpublished = await hasUnpublishedChanges(workspace.path, workspace.baseSha);
+    } catch {
+      unpublished = true;
+    }
+    if (unpublished) {
+      await keepUnpublished(
+        "run_ended_unexpectedly",
+        "The run ended before its work was published.",
+      );
+    }
+  };
   try {
     workspace = await createRunWorkspace(repoRoot, assignment.runId, assignment.workItemId);
     const configRoot = `${workspace.path}-config`;
     const settingsPath = await writePreparedClaudeConfig(configRoot);
     await overlayPreparedConfig(workspace.path, configRoot);
     const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR ?? configRoot;
-    const result = await runClaudeHeadless(
-      {
-        cwd: workspace.path,
-        prompt: `Work item: ${assignment.title}\n\n${assignment.body}\n\nMake a minimal change and stop.`,
-        instructions: "Implementer agent for myDevToDos.",
-        settingsPath,
-        maxTurns: maxTurnsFromEnv("MDT_IMPLEMENTER_MAX_TURNS", 8),
-        env: buildAgentEnv(process.env, { CLAUDE_CONFIG_DIR: claudeConfigDir, CI: "1" }),
-      },
-      (event: RunEvent) => {
-        const payload =
-          event.type === "message" && typeof event.text === "string"
-            ? { ...event, text: redactSecrets(event.text) }
-            : event;
-        events.push({ eventType: event.type, payload });
-      },
-    );
+    let result: Awaited<ReturnType<typeof runClaudeHeadless>>;
+    try {
+      result = await runClaudeHeadless(
+        {
+          cwd: workspace.path,
+          prompt: `Work item: ${assignment.title}\n\n${assignment.body}\n\nMake a minimal change and stop.`,
+          instructions: "Implementer agent for myDevToDos.",
+          settingsPath,
+          maxTurns: maxTurnsFromEnv("MDT_IMPLEMENTER_MAX_TURNS", 8),
+          env: buildAgentEnv(process.env, { CLAUDE_CONFIG_DIR: claudeConfigDir, CI: "1" }),
+        },
+        (event: RunEvent) => {
+          const payload =
+            event.type === "message" && typeof event.text === "string"
+              ? { ...event, text: redactSecrets(event.text) }
+              : event;
+          events.push({ eventType: event.type, payload });
+        },
+      );
+    } catch (error) {
+      // The session itself failed (no runtime, a crash): the run fails with the reason
+      // on record, and whatever the agent wrote before that is kept.
+      const message = redactSecrets(describe(error));
+      await keepUnpublished("agent_session_error", message);
+      events.push({
+        eventType: "error",
+        payload: { message, reason: "agent_session_error", workspaceKept: kept },
+      });
+      return {
+        sessionId: null,
+        totalCostUsd: null,
+        branch: workspace.branch,
+        status: "failed",
+        headSha: null,
+        workspacePath: kept ? workspace.path : null,
+        events,
+      };
+    }
 
     const base = {
       sessionId: result.sessionId,
       totalCostUsd: result.chargedCostUsd,
       branch: workspace.branch,
       events,
-    };
-    // Nothing the agent wrote is deleted unpublished. A worktree that holds changes on
-    // top of the commit it started from is kept, whatever ended the run, until a person
-    // removes its keep file.
-    const keepUnpublished = async (reason: string, message: string): Promise<boolean> => {
-      if (!workspace || !(await hasUnpublishedChanges(workspace.path, workspace.baseSha))) {
-        return false;
-      }
-      // The intent to keep is what protects the work. A keep file that could not be
-      // written (read-only parent, full disk) must not hand the worktree to cleanup;
-      // the sweep may still remove it later, which the event says.
-      let unmarked: string | null = null;
-      await keepWorkspace(workspace.path, `${reason}: ${message}`).catch((error: unknown) => {
-        unmarked = describe(error);
-      });
-      kept = true;
-      if (unmarked) {
-        events.push({
-          eventType: "error",
-          payload: {
-            message: `the worktree ${workspace.path} is kept, but its keep file could not be written (${unmarked}); the sweep may remove it after an hour`,
-          },
-        });
-      }
-      return kept;
     };
     if (result.status !== "succeeded") {
       await keepUnpublished("agent_session_failed", "The agent session did not succeed.");
@@ -319,6 +359,7 @@ export async function executeRun(
         installationToken,
       });
       headSha = pr.headSha;
+      published = true;
       return {
         ...base,
         status: "succeeded",
@@ -355,6 +396,7 @@ export async function executeRun(
       };
     }
   } finally {
+    await preserveOnUncertainty();
     if (workspace && !kept) {
       await removeWorkspace(workspace.path, repoRoot, workspace.branch);
     }
