@@ -69,7 +69,24 @@ storage.db
   )
   .run(id);
 recordCiStatus(storage, id, "deadbeef", "success");
-recordVerdict(storage, id, "deadbeef", "reviewer", "pass", "reviewer-runner");
+// A verdict counts only when it came from a reviewer run that succeeded.
+storage.db
+  .prepare(
+    `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, created_at, updated_at)
+     VALUES ('run-smoke', ?, 'verify', 'smoke:verify:deadbeef', 'reviewer', 'succeeded', datetime('now'), datetime('now'))`,
+  )
+  .run(id);
+recordVerdict(
+  storage,
+  id,
+  "deadbeef",
+  "reviewer",
+  "pass",
+  "reviewer-runner",
+  undefined,
+  undefined,
+  "run-smoke",
+);
 
 if (!canLeaveVerify(storage, id).allowed) {
   console.error("gate should allow after evidence");

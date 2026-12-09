@@ -56,7 +56,7 @@ myDevToDos control plane and runner on a maintainer-controlled host, connected t
 
 Detailed per-tool-path failure behaviour is tracked in R0.3 (pending). This prototype implements the Claude Code slice from R0.1.
 
-What the code enforces today (checked by tests in `packages/control-plane/src/server.test.ts`, `packages/core/src/*.test.ts`, `packages/runner/src/review.test.ts`):
+What the code enforces today (checked by tests in `packages/control-plane/src/*.test.ts`, `packages/core/src/*.test.ts`, `packages/runner/src/*.test.ts`):
 
 | Path | Control | Test |
 | --- | --- | --- |
@@ -64,20 +64,28 @@ What the code enforces today (checked by tests in `packages/control-plane/src/se
 | Implementer runner registers as reviewer | 401 with the setup token; 503 when no reviewer token exists | "registers a reviewer only with the reviewer setup token" |
 | Run result from a runner that did not claim the run | 403 `run_not_owned` | "…refuses other senders (T1.16)" |
 | Verdict for another commit, or without a marker | refused, `verdict.refused` event, gate unchanged | `post-finish.test.ts`, `review.test.ts` |
+| Verdict from a reviewer run that is still running or failed | not counted by the gate; refused on the standalone route | `gates.test.ts`, `server.test.ts` |
+| Verdict for criteria that are no longer the item's authorized ones | refused, `criteria_changed` | `verdicts.test.ts` |
+| Move to Review arriving with an edited body or without `agent:delegate` | `gate_blocked`, stage stays; judged on the incoming state | `gates.test.ts` |
+| Candidate pull request closed, missing, or in another repository | CI status failure, no check runs read | `post-finish-sync.test.ts` |
+| Finished Actions suite with a job that did not succeed, or a skipped or neutral required check | failure, not pending or success | `post-finish-sync.test.ts`, `gates.test.ts` |
+| Unpublished work of an agent (failed session, failed push) | worktree kept with a keep marker; removed only when it equals its starting commit | `execute-run-implementer.test.ts` |
+| Run result refused by the control plane (403, 404, 413) | kept under `refused/` of the runner's outbox | `outbox.test.ts` |
+| Credential material in the agent environment (`GIT_*`, `SSH_AUTH_SOCK`) | not passed | `review.test.ts` |
 | One failed CI check beside a passed one | failure, not pending | `gates.test.ts` |
 | Manifest callback with unknown `state` | 400, state consumed only on success | "refuses a manifest callback whose state was not recorded…" |
 | Token in git remote URL | not present (header through `GIT_CONFIG_*`) | "keeps the installation token out of the remote URL…" |
 | Secrets in the agent environment | not present (allowlist) | "passes only the allowlisted variables…" |
-| Runner stops heartbeating | run marked `failed` after the lease | `runner-lease.test.ts` |
+| Runner stops renewing a run's lease | run marked `failed` (`lease_expired`); a silent runner loses its runs (`runner_lost`) | `runner-lease.test.ts` |
 | Same run result delivered twice | stored once; second delivery 200 `duplicate` | `finish-run.test.ts` |
 | Verdict on a failed reviewer run | refused, `verdict.refused` event | "records the explicit verdict…" |
 | CI read fails on GitHub | cached state kept, `ci.sync_failed` event | "keeps the cached CI status…" |
 | Caller-supplied CI with the App configured | 409 `ci_ingest_disabled` | "stops taking CI evidence from a caller…" |
-| Container images | built on every pull request; Compose smoke checks both services | CI job `images` |
+| Container images | built on every pull request; Compose starts without a default token, publishes on loopback, and the stub runner completes a claimed run | CI job `images` |
 
 ## Residual risk
 
-Public dogfood accepts maintainer-only agent runs on a public repo with container and runtime controls but **without** the egress proxy until T3.2b. Spending caps and maintainer-only `agent:delegate` limit blast radius. See D-11 option B.
+Public dogfood accepts maintainer-only agent runs on a public repo with runtime controls (filtered environment, prepared configuration, spending caps, worktrees) but **without** a container and **without** the egress proxy, until T3.2a and T3.2b. Spending caps and maintainer-only `agent:delegate` limit blast radius. See D-11 option B.
 
 Known open points as of Dec 9, 2026:
 
@@ -86,7 +94,7 @@ Known open points as of Dec 9, 2026:
 - **Public read-only board.** Issue titles and bodies are public on GitHub anyway; run transcripts are published on the public URL. Transcripts are redacted for token patterns; anything else an agent prints is visible. Switch to tailnet-only with `MDT_PUBLIC_MODE=tailnet scripts/hammer/tailscale-funnel.sh` if that is not acceptable.
 - **The callback converter runs `gh` on the host** with the maintainer's login when `MDT_GITHUB_APP_AUTO_CONVERT=1`; the `state` check limits this to registrations started on the host.
 - **Evidence for CI comes from a trusted caller** (`/api/v1/gates/ci`, operator token) only on an instance without the GitHub App; with the App the route answers 409 and the control plane reads check runs itself (webhooks follow in T5.4).
-- **Installation tokens are not scoped by GitHub.** A runner executing a run can read and write the repository with every permission of the App (contents, pull requests, checks). A second App with fewer permissions for runners is the follow-up; until then the token lasts one hour and is never shown on the board.
+- **Installation tokens are narrowed, not small.** Each token is asked for only what its caller needs and for the served repository: a reviewer run gets Contents and Pull requests read, an implementer run gets them write, the issue sync gets Issues read, the control plane keeps Checks write ([`docs/github-app.md`](github-app.md#what-one-installation-token-may-do-since-dec-9-2026)). Within that scope the token is the App for one hour. Checks write stays with the control plane, and no token is shown on the board.
 - **The host user is the boundary on Hammer.** The agent runs as the same Unix user as the control plane; `.env` is mode 0600 for that user, so a shell command in an agent run can still read it. `.env.runner` removes the key from the agent's environment, not from the file system. T3.2a (container) closes this.
 
 ## Approvals (T0.6 acceptance #2)

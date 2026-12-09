@@ -15,7 +15,7 @@ The product is under active development. Planning lives in [docs/PRD.md](docs/PR
 ## Try the skeleton
 
 ```bash
-docker compose up --build
+MDT_RUNNER_SETUP_TOKEN=$(openssl rand -hex 16) docker compose up --build
 ```
 
 Open http://localhost:8080 and http://localhost:8080/health. See [docs/install.md](docs/install.md).

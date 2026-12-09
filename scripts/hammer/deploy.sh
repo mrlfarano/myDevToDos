@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Deploy myDevToDos to hammer (la@192.168.50.3): git clone/pull + launchd.
+# Deploy myDevToDos to Hammer (ssh alias hammer): git clone/pull + launchd.
 set -euo pipefail
-HOST="${MDT_DEPLOY_HOST:-la@192.168.50.3}"
+HOST="${MDT_DEPLOY_HOST:-hammer}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEST="${MDT_DEPLOY_DEST:-~/dev/work-midnalabs/myDevToDos}"
 BRANCH="${MDT_DEPLOY_BRANCH:-ph1/gate-experiment}"
@@ -33,22 +33,22 @@ PARENT="$(dirname "$DEST")"
 mkdir -p "$PARENT"
 if [ -d "$DEST" ] && [ ! -d "$DEST/.git" ]; then
   echo "Migrating non-git deploy at $DEST to git clone"
-  BK="$(mktemp -d)"
+  # The clone is prepared beside the live directory and verified before anything of
+  # the live directory moves. A failed clone leaves the deployment as it was.
+  STAGE="$(mktemp -d "$PARENT/.mydevtodos-stage.XXXXXX")"
+  git clone --branch "$BRANCH" -- "$REPO_URL" "$STAGE"
+  git -C "$STAGE" rev-parse HEAD >/dev/null
   for f in .env .env.runner github-app.env; do
-    [ -f "$DEST/$f" ] && cp "$DEST/$f" "$BK/$f"
+    [ -f "$DEST/$f" ] && cp "$DEST/$f" "$STAGE/$f" && chmod 600 "$STAGE/$f"
   done
   for d in data logs; do
-    [ -d "$DEST/$d" ] && cp -R "$DEST/$d" "$BK/$d"
+    [ -d "$DEST/$d" ] && mkdir -p "$STAGE/$d" && cp -R "$DEST/$d/." "$STAGE/$d/"
   done
-  rm -rf "$DEST"
-  git clone --branch "$BRANCH" -- "$REPO_URL" "$DEST"
-  for f in .env .env.runner github-app.env; do
-    [ -f "$BK/$f" ] && cp "$BK/$f" "$DEST/$f" && chmod 600 "$DEST/$f"
-  done
-  for d in data logs; do
-    [ -d "$BK/$d" ] && mkdir -p "$DEST/$d" && cp -R "$BK/$d/." "$DEST/$d/"
-  done
-  rm -rf "$BK"
+  # Two renames in one directory: the old deployment is kept beside the new one.
+  OLD="$DEST.backup-$(date +%Y%m%d%H%M%S)"
+  mv "$DEST" "$OLD"
+  mv "$STAGE" "$DEST"
+  echo "The previous directory is kept at $OLD. Remove it once the new checkout serves."
 fi
 if [ -d "$DEST/.git" ]; then
   cd "$DEST"
@@ -226,5 +226,5 @@ curl -fsS "http://127.0.0.1:${RN_PORT}/health"
 echo ""
 PUBLIC="${MDT_PUBLIC_URL:-https://hammer-1.tailf3701e.ts.net}"
 echo "UI (Tailscale Funnel): ${PUBLIC}/  (LaunchAgent com.mydevtodos.funnel)"
-echo "LAN: http://192.168.50.3:${CP_PORT}"
+echo "Tailnet: http://hammer-1:${CP_PORT}  (ssh hammer)"
 REMOTE

@@ -1,6 +1,6 @@
 # Deploy to Hammer
 
-SSH: `la@192.168.50.3` (macOS arm64, nvm Node 24).  
+SSH: `hammer` (`la@hammer`, the tailnet name; macOS arm64, nvm Node 24).  
 **Public UI / GitHub App:** [https://hammer-1.tailf3701e.ts.net](https://hammer-1.tailf3701e.ts.net) via **Tailscale Funnel** → local control plane **:9080**.
 
 ## Tailscale Funnel (required for GitHub App)
@@ -27,14 +27,14 @@ The script writes an HTML page that posts the App manifest to GitHub; open the p
 
 ## Deploy / update
 
-Run the scripts from your workstation with `MDT_DEPLOY_HOST=hammer` (the tailnet name; the LAN address below does not answer from every network). Deploying never copies or resets host state: `.env`, `.env.runner`, `github-app.env`, `data/` and `logs/` stay, and a checkout with unpushed commits stops the deploy (`MDT_DEPLOY_FORCE=1` resets tracked files).
+Run the scripts from your workstation with `MDT_DEPLOY_HOST=hammer` (the tailnet name; the LAN address does not answer from every network). Deploying never copies or resets host state: `.env`, `.env.runner`, `github-app.env`, `data/` and `logs/` stay, and a checkout with unpushed commits stops the deploy (`MDT_DEPLOY_FORCE=1` resets tracked files).
 
 Each deploy writes `.env.runner` with [`render-runner-env.sh`](render-runner-env.sh): what the runner process needs (its identity and limits, the repository, the model key, the one setup token matching its role) and nothing else. The App private key stays in `.env`, read only by the control plane.
 
 Default **`MDT_DEPLOY_MODE=git`**: `git clone` / `git pull` on Hammer (required for `git worktree` + push). Use **`MDT_DEPLOY_MODE=rsync`** only for quick local experiments (no draft PR).
 
 ```bash
-export MDT_DEPLOY_HOST=la@192.168.50.3   # optional
+export MDT_DEPLOY_HOST=hammer   # optional (the default)
 export MDT_DEPLOY_DEST=~/dev/work-midnalabs/myDevToDos
 export MDT_DEPLOY_BRANCH=ph1/gate-experiment
 ./scripts/hammer/deploy.sh
@@ -70,7 +70,7 @@ The smoke registers a reviewer with a random token, delivers a verdict through t
 ## Operations
 
 ```bash
-ssh la@192.168.50.3
+ssh hammer
 ./scripts/hammer/tailscale-funnel.sh
 launchctl kickstart -k "gui/$(id -u)/com.mydevtodos.control-plane"
 launchctl kickstart -k "gui/$(id -u)/com.mydevtodos.runner"
@@ -87,7 +87,7 @@ tail -f ~/dev/work-midnalabs/myDevToDos/logs/com.mydevtodos.control-plane.log
 
 ## SSH deploy access
 
-Deploy scripts use `ssh la@192.168.50.3` (or `MDT_DEPLOY_HOST`). If you see **Permission denied (publickey)**, add the deploy machine’s public key to `~/.ssh/authorized_keys` on Hammer for user `la`, then retry `./scripts/hammer/deploy.sh`.
+Deploy scripts use `ssh hammer` (or `MDT_DEPLOY_HOST`). If you see **Permission denied (publickey)**, add the deploy machine’s public key to `~/.ssh/authorized_keys` on Hammer for user `la`, then retry `./scripts/hammer/deploy.sh`.
 
 From WSL/Maya, print the line to paste on Hammer:
 

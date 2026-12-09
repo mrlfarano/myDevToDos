@@ -21,7 +21,7 @@ Two routes end with the same environment: by hand in the GitHub settings, or thr
 
 ### By hand (how the dogfood App was set up on Dec 9, 2026)
 
-1. Open <https://github.com/settings/apps/new>. Name (unique on GitHub), homepage URL, redirect URI `{MDT_PUBLIC_URL}/github/app/callback`. Webhook: leave Active off. Repository permissions: Contents read and write, Pull requests read and write, Checks read and write (Metadata becomes read-only by itself). Events: none while the webhook is inactive, because PH1 reads check runs through the REST API. Install on this account only.
+1. Open <https://github.com/settings/apps/new>. Name (unique on GitHub), homepage URL, redirect URI `{MDT_PUBLIC_URL}/github/app/callback`. Webhook: leave Active off. Repository permissions: Contents read and write, Pull requests read and write, Checks read and write, Issues read (the issue sync reads the board's issues with an App token; Metadata becomes read-only by itself). Events: none while the webhook is inactive, because PH1 reads check runs through the REST API. Install on this account only.
 2. App settings, Credentials: **Generate a private key**. GitHub downloads the `.pem` once and never shows it again. Keep it out of logs and chat: put it into the control plane `.env` as `GITHUB_APP_PRIVATE_KEY` (newlines written as `\n`) and delete the download.
 3. Install App on the repository: **Only select repositories**.
 4. GitHub then shows `https://github.com/settings/installations/<installation id>`; that number is `GITHUB_APP_INSTALLATION_ID`.
@@ -33,6 +33,19 @@ Checked on Dec 9, 2026:
 - The webhook stays inactive: PH1 reads check runs through the REST API and the control plane has no receiver for `/github/webhooks` until T5.4.
 - Installation tokens start with `ghs_`, lasted one hour and had 383 characters. GitHub's settings page announced a longer stateless format (about 520 characters), so the code assumes neither a length nor an alphabet (`redactSecrets`).
 - `GET /app/installations/{id}/repositories` answers 404 for a JWT; it takes an installation token. The `permissions` object on repository answers shows `false` for everything even when the App can write, so test a write (draft pull request, check run) instead of reading it.
+
+### What one installation token may do (since Dec 9, 2026)
+
+Each token is asked for only what its caller needs (`TOKEN_PERMISSIONS` in `packages/core/src/github-app.ts`). GitHub narrows it further to the permissions the App has, and to `GITHUB_OWNER/GITHUB_REPO` when both are set:
+
+| Caller | Permissions asked |
+| --- | --- |
+| Issue sync (`POST /api/v1/integrations/github/sync`) | Issues read |
+| A runner executing a reviewer run | Contents read, Pull requests read |
+| A runner executing an implementer run | Contents write, Pull requests write |
+| The control plane (gate check, CI and pull request reads) | Checks write, Contents read, Pull requests read |
+
+An App created before this change has no Issues permission. Add **Issues: Read-only** under App settings → Repository permissions before using the App for the issue sync: the dogfood App `mydevtodos` (App ID 6124975) was created without it. The manifest asks for it from the start.
 
 ### Manifest flow (one hour)
 

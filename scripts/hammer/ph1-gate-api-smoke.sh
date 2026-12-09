@@ -16,8 +16,10 @@ set +a
 : "${MDT_RUNNER_SETUP_TOKEN:?MDT_RUNNER_SETUP_TOKEN missing in $ROOT/.env}"
 : "${MDT_REVIEWER_SETUP_TOKEN:?MDT_REVIEWER_SETUP_TOKEN missing in $ROOT/.env}"
 export PATH="/opt/homebrew/opt/node@24/bin:$PATH"
-# With a GitHub App configured, the control plane reads CI from GitHub itself,
-# so the smoke uses the deployed commit and waits for its CI to conclude.
+# With a GitHub App configured, the control plane reads CI from GitHub itself and
+# only for a pull request of the served repository, so the smoke uses the
+# repository's smoke fixture pull request (branch smoke/ph1-gate). gh must be
+# signed in on the host.
 if [ -n "${GITHUB_APP_ID:-}" ]; then
   export MDT_SMOKE_LIVE_CI=1
 fi

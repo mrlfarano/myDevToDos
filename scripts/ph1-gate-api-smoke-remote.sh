@@ -6,10 +6,13 @@
 # Needs:   MDT_CONTROL_PLANE_URL, MDT_RUNNER_SETUP_TOKEN, MDT_REVIEWER_SETUP_TOKEN
 # Optional: MDT_SMOKE_LIVE_CI=1
 #   With a GitHub App the control plane reads CI itself and refuses caller-supplied
-#   checks, so the smoke then uses a real commit and waits for its CI to conclude.
-#   MDT_REPO_ROOT (checkout whose HEAD is the commit; default .),
-#   MDT_SMOKE_CI_WAIT seconds (480).
+#   checks, and it reads CI only for a pull request of the served repository. The smoke
+#   then uses that repository's smoke fixture: a draft pull request from the branch
+#   smoke/ph1-gate that is never merged (MDT_SMOKE_PR=<number> selects another one).
+#   It is found with gh, which must be signed in. MDT_SMOKE_CI_WAIT seconds (480).
 #
+# Everything the smoke creates carries an id of its own (smoke-<random>): it never
+# touches a card of the board, and it can only claim the review it queued itself.
 # The reviewer identity lasts for this run only: a random token, revoked at the end.
 # The smoke card is archived at the end, so the board keeps only real work.
 set -euo pipefail
@@ -23,19 +26,37 @@ if [[ -z "$BASE" || -z "$SETUP" || -z "$REV_SETUP" ]]; then
 fi
 BASE="${BASE%/}"
 LIVE_CI="${MDT_SMOKE_LIVE_CI:-0}"
-HOST_ID="${HOST_ID:-$((9100 + RANDOM % 800))}"
+# Not an issue number: the id of a real card is never this one.
+HOST_ID="${HOST_ID:-smoke-$(openssl rand -hex 8)}"
 WORK="github:${HOST_ID}"
 REV_TOKEN="$(openssl rand -hex 32)"
 RUNNER_ID=""
-# The seeded pull request uses an URL outside the served repository on purpose: the
+# Without live CI the seeded pull request points outside the served repository: the
 # control plane publishes gate checks only for its own pull requests, so a smoke
-# never leaves a check run on the real commit.
+# never leaves a check run on a real commit.
 HEAD_SHA="$(openssl rand -hex 20)"
-if [ "$LIVE_CI" = "1" ]; then
-  HEAD_SHA="$(git -C "${MDT_REPO_ROOT:-.}" rev-parse HEAD)"
-fi
 PR_NUMBER=900
 PR_URL="https://github.com/example/pull/900"
+PR_BRANCH="mdt/smoke"
+if [ "$LIVE_CI" = "1" ]; then
+  # gh talks to the served repository when the control plane's variables are at hand,
+  # otherwise to the repository of the working directory.
+  gh_repo=()
+  if [ -n "${GITHUB_OWNER:-}" ] && [ -n "${GITHUB_REPO:-}" ]; then
+    gh_repo=(--repo "${GITHUB_OWNER}/${GITHUB_REPO}")
+  fi
+  PR_NUMBER="${MDT_SMOKE_PR:-$(gh ${gh_repo[@]+"${gh_repo[@]}"} pr list --head smoke/ph1-gate --state open \
+    --json number --jq '.[0].number')}"
+  [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || {
+    echo "MDT_SMOKE_LIVE_CI=1 needs the smoke fixture: an open draft pull request from smoke/ph1-gate, or MDT_SMOKE_PR=<number>. Found: '${PR_NUMBER}'" >&2
+    exit 2
+  }
+  pull_request="$(gh ${gh_repo[@]+"${gh_repo[@]}"} pr view "$PR_NUMBER" \
+    --json number,url,headRefOid,headRefName,baseRefName)"
+  HEAD_SHA="$(echo "$pull_request" | jq -r .headRefOid)"
+  PR_URL="$(echo "$pull_request" | jq -r .url)"
+  PR_BRANCH="$(echo "$pull_request" | jq -r .headRefName)"
+fi
 
 operator() { echo "authorization: Bearer ${SETUP}"; }
 reviewer_setup() { echo "authorization: Bearer ${REV_SETUP}"; }
@@ -66,7 +87,7 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/v1/integrati
 
 # Seed the pull request row that an implementer run would have created (T1.8).
 json -X POST "${BASE}/api/v1/smoke/pull-request" -H "$(operator)" \
-  -d "{\"workItemId\":\"${WORK}\",\"number\":${PR_NUMBER},\"url\":\"${PR_URL}\",\"headSha\":\"${HEAD_SHA}\",\"branch\":\"mdt/smoke\",\"base\":\"main\"}" >/dev/null
+  -d "{\"workItemId\":\"${WORK}\",\"number\":${PR_NUMBER},\"url\":\"${PR_URL}\",\"headSha\":\"${HEAD_SHA}\",\"branch\":\"${PR_BRANCH}\",\"base\":\"main\"}" >/dev/null
 
 post_issue stage:verify >/dev/null
 
@@ -94,11 +115,13 @@ if [ "$LIVE_CI" != "1" ]; then
   [[ "$code" == "200" ]] || { echo "gates/ci answered ${code}, expected 200" >&2; exit 1; }
 fi
 
-# A reviewer runner with its own credential claims the reviewer run queued for Verify
-# and delivers its verdict with the run result (T1.16), bound to the candidate commit.
+# A reviewer runner with its own credential claims the reviewer run queued for Verify,
+# asking for this item's work only, and delivers its verdict with the run result
+# (T1.16), bound to the candidate commit and to the criteria the run was given.
 RUNNER_ID="$(json -X POST "${BASE}/api/v1/runners/register" -H "$(reviewer_setup)" \
   -d "{\"name\":\"ph1-gate-smoke-rev-${HOST_ID}\",\"token\":\"${REV_TOKEN}\",\"runnerRole\":\"reviewer\"}" | jq -r .runnerId)"
-assignment="$(json -X POST "${BASE}/api/v1/runners/heartbeat" -H "$(reviewer)" -d '{}')"
+assignment="$(json -X POST "${BASE}/api/v1/runners/heartbeat" -H "$(reviewer)" \
+  -d "{\"workItemId\":\"${WORK}\"}")"
 [[ "$(echo "$assignment" | jq -r '.assignment.workItemId')" == "$WORK" ]] || {
   echo "reviewer run was not handed out: $assignment" >&2
   exit 1
@@ -109,21 +132,27 @@ assignment="$(json -X POST "${BASE}/api/v1/runners/heartbeat" -H "$(reviewer)" -
 }
 RUN_ID="$(echo "$assignment" | jq -r .assignment.runId)"
 completed="$(json -X POST "${BASE}/api/v1/runs/${RUN_ID}/complete" -H "$(reviewer)" \
-  -d "{\"status\":\"succeeded\",\"sessionId\":\"smoke\",\"totalCostUsd\":0,\"headSha\":\"${HEAD_SHA}\",\"branch\":\"mdt/smoke\",\"workspacePath\":null,\"events\":[{\"eventType\":\"message\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"text\":\"Smoke reviewer.\"}}],\"verdict\":{\"verdict\":\"pass\",\"commitSha\":\"${HEAD_SHA}\",\"details\":\"smoke\"}}")"
+  -d "{\"status\":\"succeeded\",\"sessionId\":\"smoke\",\"totalCostUsd\":0,\"headSha\":\"${HEAD_SHA}\",\"branch\":\"${PR_BRANCH}\",\"workspacePath\":null,\"events\":[{\"eventType\":\"message\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"text\":\"Smoke reviewer.\"}}],\"verdict\":{\"verdict\":\"pass\",\"commitSha\":\"${HEAD_SHA}\",\"details\":\"smoke\",\"criteriaSha256\":\"$(echo "$assignment" | jq -r .assignment.criteriaSha256)\"}}")"
 [[ "$(echo "$completed" | jq -r '.verdict.accepted // empty')" == "true" ]] || {
   echo "verdict was not accepted: $completed" >&2
   exit 1
 }
 
 if [ "$LIVE_CI" = "1" ]; then
-  # The verdict triggers a CI read from GitHub for this commit. Wait until every
-  # check run has concluded; a failed or skipped check keeps the gate closed.
+  # The verdict triggers a CI read from GitHub for this commit. Wait until the gate
+  # counts CI as a success: every check run concluded and GitHub Actions finished.
+  # A check that concluded with anything but success ends the wait at once.
   deadline=$((SECONDS + ${MDT_SMOKE_CI_WAIT:-480}))
   while :; do
-    open="$(gate | jq '[.ciChecks[] | select(.conclusion == null or .conclusion == "" or .conclusion == "queued" or .conclusion == "in_progress" or .conclusion == "pending" or .conclusion == "waiting" or .conclusion == "requested")] | length')"
-    if [ "$open" = "0" ]; then break; fi
+    view="$(gate)"
+    failed="$(echo "$view" | jq '[.ciChecks[] | select(.conclusion != null and .conclusion != "" and .conclusion != "success")] | length')"
+    if [ "$failed" != "0" ]; then
+      echo "CI on ${HEAD_SHA} has a check that did not succeed: $(echo "$view" | jq -c '[.ciChecks[] | {name, conclusion, app: .app.slug}]')" >&2
+      exit 1
+    fi
+    if ! echo "$view" | jq -e '.gate.missing | index("ci_success")' >/dev/null; then break; fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-      echo "CI on ${HEAD_SHA} did not conclude within ${MDT_SMOKE_CI_WAIT:-480}s: $(gate | jq -c '[.ciChecks[] | {name, conclusion, app: .app.slug}]')" >&2
+      echo "CI on ${HEAD_SHA} is not a success within ${MDT_SMOKE_CI_WAIT:-480}s: $(echo "$view" | jq -c '{missing: .gate.missing, ciChecks: [.ciChecks[] | {name, conclusion, app: .app.slug}]}')" >&2
       exit 1
     fi
     sleep 15

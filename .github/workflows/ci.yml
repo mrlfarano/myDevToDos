@@ -77,13 +77,34 @@ jobs:
         run: |
           docker build -f docker/control-plane.Dockerfile -t mydevtodos/control-plane:ci .
           docker build -f docker/runner.Dockerfile -t mydevtodos/runner:ci .
-      - name: Start the stack and read both health endpoints
+      - name: Start the stack, read both health endpoints, and run one claim
+        # The token is required and has no default; this one lives for the job.
+        env:
+          MDT_RUNNER_SETUP_TOKEN: ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           docker compose up -d --wait
           curl -fsS http://127.0.0.1:8080/health
           curl -fsS http://127.0.0.1:8081/health
-          token=dev-setup-token
+          token="$MDT_RUNNER_SETUP_TOKEN"
           curl -fsS -H "authorization: Bearer $token" http://127.0.0.1:8080/api/v1/runners | grep -q compose-runner
+          # The stub runner registers, claims the queued Build run and completes it:
+          # registration alone would not show that a claim goes through.
+          curl -fsS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
+            -H "authorization: Bearer $token" -H 'content-type: application/json' \
+            -d '{"host":"github","hostId":"smoke-compose","title":"Compose claim smoke","body":"Criteria","labels":["agent:delegate","stage:build"]}' >/dev/null
+          status=none
+          for _ in $(seq 1 30); do
+            status="$(curl -fsS http://127.0.0.1:8080/api/v1/runs \
+              | jq -r '[.runs[] | select(.workItemId == "github:smoke-compose") | .status] | first // "none"')"
+            [ "$status" = "succeeded" ] && break
+            sleep 2
+          done
+          test "$status" = "succeeded" || {
+            echo "the stub runner did not complete the queued run (status: $status)" >&2
+            exit 1
+          }
+          curl -fsS -X POST http://127.0.0.1:8080/api/v1/work-items/github:smoke-compose/archive \
+            -H "authorization: Bearer $token" >/dev/null
       - name: Stop the stack
         if: always()
         run: docker compose down -v

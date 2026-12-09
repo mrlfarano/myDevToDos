@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Hammer-only smoke: git worktree → push branch → draft PR → close (PAT/gh path, no Claude).
 set -euo pipefail
-HOST="${MDT_DEPLOY_HOST:-la@192.168.50.3}"
+HOST="${MDT_DEPLOY_HOST:-hammer}"
 REPO="${GITHUB_OWNER:-mrlfarano}/${GITHUB_REPO:-myDevToDos}"
 
 ssh "$HOST" "bash -lc $(printf '%q' "

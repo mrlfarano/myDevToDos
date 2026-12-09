@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-HOST="${MDT_DEPLOY_HOST:-la@192.168.50.3}"
+HOST="${MDT_DEPLOY_HOST:-hammer}"
 
 ssh "$HOST" "bash -lc 'bash -s'" <<'REMOTE'
 set -euo pipefail

@@ -26,7 +26,7 @@ code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/health")"
 smoke=0
 "$ROOT/scripts/ph1-gate-api-smoke-remote.sh" || smoke=$?
 if [ "$smoke" = "3" ]; then
-  echo "verify-ph1-live: the control plane reads CI from GitHub; repeating the smoke against a real commit"
+  echo "verify-ph1-live: the control plane reads CI from GitHub; repeating the smoke against the repository's smoke fixture pull request"
   MDT_SMOKE_LIVE_CI=1 MDT_REPO_ROOT="${MDT_REPO_ROOT:-$ROOT}" "$ROOT/scripts/ph1-gate-api-smoke-remote.sh"
 elif [ "$smoke" != "0" ]; then
   exit "$smoke"

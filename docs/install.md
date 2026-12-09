@@ -7,14 +7,18 @@ This document describes the **current** developer and Docker install. The under-
 ```bash
 git clone https://github.com/mrlfarano/myDevToDos.git
 cd myDevToDos
-docker compose up --build
+MDT_RUNNER_SETUP_TOKEN=$(openssl rand -hex 16) docker compose up --build
 ```
+
+`MDT_RUNNER_SETUP_TOKEN` has no default: Compose refuses to start without it (an `.env` file beside `docker-compose.yml` works too). It authorizes operator routes and lets the runner register. Both ports are published on `127.0.0.1` only.
 
 | Service | URL |
 | --- | --- |
 | Web UI + API | http://localhost:8080 |
 | Control plane health | http://localhost:8080/health |
 | Runner health | http://localhost:8081/health |
+
+The stack starts with `MDT_RUNNER_STUB=1`: the runner completes runs without an agent runtime. CI runs the same stack and checks that a queued Build run is claimed and completed ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml), job `images`).
 
 Data persists in the `mdt-data` Docker volume (`SQLITE_PATH=/data/mydevtodos.sqlite`).
 
@@ -25,8 +29,10 @@ Requirements: Node.js 22.19+.
 ```bash
 npm ci
 npm run build
-npm run dev
+MDT_RUNNER_SETUP_TOKEN=dev-setup-token npm run dev   # your own value outside a throwaway checkout
 ```
+
+Without `MDT_RUNNER_SETUP_TOKEN` the control plane answers 503 on operator routes and the runner cannot register.
 
 In another terminal:
 
@@ -37,7 +43,7 @@ node packages/cli/dist/cli.js health
 Simulate a GitHub issue entering **Build**. Operator routes need the control plane's `MDT_RUNNER_SETUP_TOKEN`; without one configured they answer 503 and nothing can create a run:
 
 ```bash
-TOKEN=dev-setup-token   # the control plane's MDT_RUNNER_SETUP_TOKEN
+TOKEN=dev-setup-token   # the value npm run dev was started with
 curl -sS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
   -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"host":"github","hostId":"1","title":"Demo","body":"Do the thing","labels":["agent:delegate"]}'
@@ -55,14 +61,14 @@ After `npm run build`, verify the Verify gate locally with `npm run smoke:gate` 
 
 ### What a runner may do, and what an operator can undo
 
-- A registered runner receives an installation token only while it is executing a run (`POST /api/v1/github/installation-token` answers 403 `no_active_run` otherwise). The token is not scoped by GitHub: during a run the runner can read and write the repository with the App's permissions. The control plane alone publishes gate checks.
+- A registered runner receives an installation token only while it is executing a run (`POST /api/v1/github/installation-token` answers 403 `no_active_run` otherwise). Each token is asked for only what the run needs and for the served repository only: Contents and Pull requests read for a reviewer, write for an implementer ([`docs/github-app.md`](github-app.md#what-one-installation-token-may-do-since-dec-9-2026)). Within that scope the runner acts as the App until the token expires (one hour). The control plane alone publishes gate checks.
 - A runner that restarts with its saved `MDT_RUNNER_TOKEN` resumes its identity. The same token or name with another role is refused (409 `role_mismatch`); a revoked token stays refused (403 `runner_revoked`).
 - Operator routes, all with the control plane's `MDT_RUNNER_SETUP_TOKEN`: `GET /api/v1/runners` (list), `DELETE /api/v1/runners/:runnerId` (revoke; its running runs fail with `runner_revoked`), `POST /api/v1/work-items/:workItemId/archive` (removes a card from the board and from dispatch; the ledger keeps it), `POST /api/v1/github/app-check` (503 `github_app_not_configured`, or 200 with `expiresAt` once the App can mint a token; never returns a token).
 - On Hammer the runner process reads `.env.runner`, written by [`scripts/hammer/render-runner-env.sh`](../scripts/hammer/render-runner-env.sh) from `.env` during each deploy: the runner's own settings, the repository, the model key and the one setup token matching its role. The GitHub App private key, the App installation ID and the other role's token stay with the control plane.
 
 ## Hammer (macOS, bare metal)
 
-Host **Hammer** (`la@192.168.50.3`, macOS) runs the stack without Docker via LaunchAgents. Control plane listens on **9080** (9081 runner) because 8080/8081 are often taken locally. **Tailscale Funnel** publishes HTTPS at **https://hammer-1.tailf3701e.ts.net** for the UI and GitHub App OAuth (run [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) on Hammer after deploy).
+Host **Hammer** (`ssh hammer`, macOS) runs the stack without Docker via LaunchAgents. Control plane listens on **9080** (9081 runner) because 8080/8081 are often taken locally. **Tailscale Funnel** publishes HTTPS at **https://hammer-1.tailf3701e.ts.net** for the UI and GitHub App OAuth (run [`scripts/hammer/tailscale-funnel.sh`](../scripts/hammer/tailscale-funnel.sh) on Hammer after deploy).
 
 ```bash
 ./scripts/hammer/deploy.sh
