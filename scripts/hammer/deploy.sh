@@ -63,8 +63,15 @@ DEST="${1/#\~/$HOME}"
 cd "$DEST"
 export NVM_DIR="$HOME/.nvm"
 # shellcheck source=/dev/null
-[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-nvm use 24 2>/dev/null || nvm use default
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+  . "$NVM_DIR/nvm.sh"
+  nvm use 24 2>/dev/null || nvm use default
+elif [ -x /opt/homebrew/opt/node@24/bin/node ]; then
+  export PATH="/opt/homebrew/opt/node@24/bin:$PATH"
+else
+  echo "node not found: install nvm or brew install node@24" >&2
+  exit 1
+fi
 npm ci
 npm run build
 mkdir -p "$DEST/data" "$DEST/logs"
@@ -111,7 +118,7 @@ write_plist() {
   <array>
     <string>/bin/bash</string>
     <string>-lc</string>
-    <string>export NVM_DIR="$HOME/.nvm"; . "\$NVM_DIR/nvm.sh"; nvm use 24 2>/dev/null || nvm use default; set -a; source "$DEST/.env"; set +a; exec $program</string>
+    <string>export NVM_DIR="$HOME/.nvm"; if [ -s "\$NVM_DIR/nvm.sh" ]; then . "\$NVM_DIR/nvm.sh"; nvm use 24 2>/dev/null || nvm use default; elif [ -x /opt/homebrew/opt/node@24/bin/node ]; then export PATH="/opt/homebrew/opt/node@24/bin:\$PATH"; fi; set -a; source "$DEST/.env"; set +a; exec $program</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -138,7 +145,7 @@ cat >"$FUNNEL_PLIST" <<FUNPLIST
   <array>
     <string>/bin/bash</string>
     <string>-lc</string>
-    <string>sleep 10; export NVM_DIR="$HOME/.nvm"; set -a; source "$DEST/.env"; set +a; exec "$DEST/scripts/hammer/tailscale-funnel.sh"</string>
+    <string>sleep 10; export NVM_DIR="$HOME/.nvm"; if [ -s "\$NVM_DIR/nvm.sh" ]; then . "\$NVM_DIR/nvm.sh"; elif [ -x /opt/homebrew/opt/node@24/bin/node ]; then export PATH="/opt/homebrew/opt/node@24/bin:\$PATH"; fi; set -a; source "$DEST/.env"; set +a; exec "$DEST/scripts/hammer/tailscale-funnel.sh"</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>$DEST/logs/com.mydevtodos.funnel.log</string>

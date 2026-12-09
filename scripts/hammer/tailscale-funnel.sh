@@ -15,7 +15,15 @@ PUBLIC="${MDT_PUBLIC_URL:-https://${FUNNEL_HOST}}"
 PUBLIC="${PUBLIC%/}"
 
 if ! command -v tailscale >/dev/null 2>&1; then
-  echo "tailscale not on PATH (use bash -lc on Hammer)" >&2
+  for candidate in /opt/homebrew/bin/tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
+    if [ -x "$candidate" ]; then
+      export PATH="$(dirname "$candidate"):$PATH"
+      break
+    fi
+  done
+fi
+if ! command -v tailscale >/dev/null 2>&1; then
+  echo "tailscale not on PATH (brew install tailscale and tailscale up on Hammer)" >&2
   exit 1
 fi
 
