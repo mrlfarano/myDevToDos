@@ -54,7 +54,7 @@ curl -sS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
 curl -sS http://127.0.0.1:8080/api/v1/runs | jq .   # read-only routes stay public
 ```
 
-With `MDT_RUNNER_SETUP_TOKEN` matching on control plane and runner, the local runner claims queued runs. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter in a git worktree with prepared configuration and a filtered environment, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR with the App installation token or `gh`.
+With `MDT_RUNNER_SETUP_TOKEN` matching on control plane and runner, the local runner claims queued runs. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter in a git worktree with prepared configuration and a filtered environment, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR with an installation token issued for that run. `MDT_PUBLISH_MODE=gh` on the runner publishes with the signed-in `gh` instead: the operator's explicit choice, never the fallback of a refused token.
 
 Register a **reviewer** runner with `MDT_RUNNER_ROLE=reviewer` and `MDT_REVIEWER_SETUP_TOKEN` on both sides (T1.16). Reviewers never receive the implementer's setup token: a reviewer verdict can open the Verify gate, so it must come from a separately registered runner. A reviewer run checks the candidate commit out read-only, receives only the issue criteria and the diff, and ends with one line `VERDICT: PASS` or `VERDICT: FAIL`; a reply without that line leaves the gate closed. Configure the GitHub App per [`docs/github-app.md`](github-app.md) for per-run installation tokens and `mydevtodos/gates` checks. Helper: `./scripts/setup-github-app.sh`.
 
@@ -96,11 +96,15 @@ GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL
 | `MDT_CONTROL_PLANE_URL` | runner, CLI | `http://127.0.0.1:8080` |
 | `RUNNER_PORT` | runner | `8081` |
 | `MDT_HEARTBEAT_MS` | runner | `5000` |
-| `MDT_RUNNER_SETUP_TOKEN` | control plane, runner | none; operator routes and implementer registration fail closed without it |
+| `MDT_RUNNER_SETUP_TOKEN` | control plane | none; operator routes fail closed without it. Keep it off runner hosts |
+| `MDT_IMPLEMENTER_SETUP_TOKEN` | control plane, implementer runner | none; implementer registration accepts the operator token only while this is unset |
 | `MDT_REVIEWER_SETUP_TOKEN` | control plane, reviewer runner | none; reviewers cannot register without it |
+| `MDT_PUBLISH_MODE` | implementer runner | `app` (an installation token per run); `gh` publishes with the signed-in `gh` and git credentials of the runner's user |
 | `MDT_DEV_OPEN_REGISTRATION` | control plane | unset; `1` allows implementer registration without a token (development only) |
 | `MDT_RUNNER_LEASE_MS` | control plane | `90000`; a run whose runner misses it is marked failed |
 | `MDT_CI_SYNC_INTERVAL_MS` | control plane | `60000`; how often (ms) CI is re-read from GitHub for items in Verify or Review; `0` turns it off. Each pass also reads the pull request head from GitHub: a new head sends the item back to Verify and queues a new reviewer run |
+| `MDT_REQUIRED_CI_CHECKS` | control plane | unset: checks named `ci` or `verify`; else exact names, comma-separated. A missing name is pending; a skipped, neutral or failed one is a failure; success needs every GitHub Actions suite completed |
+| `MDT_CI_MAX_AGE_MS` | control plane | `900000`; a cached CI success older than this does not count until GitHub confirms the head again |
 | `MDT_LEASE_SWEEP_INTERVAL_MS` | control plane | `30000`; how often (ms) runs whose runner stopped sending the lease heartbeat are marked failed (`runner_lost`); `0` turns it off |
 | `MDT_BOARD_TOKEN` | control plane | unset; when set, the read routes (`/api/v1/work-items`, `/api/v1/runs`, `/api/v1/runs/:id/events`, the gate view) need `authorization: Bearer <token>`. The web UI sends no token yet |
 | `MDT_RUNNER_OUTBOX` | runner | temp directory; run results that could not be delivered wait here and are sent before the next claim |

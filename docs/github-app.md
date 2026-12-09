@@ -36,7 +36,7 @@ Checked on Dec 9, 2026:
 
 ### What one installation token may do (since Dec 9, 2026)
 
-Each token is asked for only what its caller needs (`TOKEN_PERMISSIONS` in `packages/core/src/github-app.ts`). GitHub narrows it further to the permissions the App has, and to `GITHUB_OWNER/GITHUB_REPO` when both are set:
+Each token is asked for only what its caller needs (`TOKEN_PERMISSIONS` in `packages/core/src/github-app.ts`). GitHub narrows it further to the permissions the App has, and to the repository named by `GITHUB_REPO` on the control plane; without that variable the control plane issues no token at all (a token without a repository would reach every repository of the installation).
 
 | Caller | Permissions asked |
 | --- | --- |

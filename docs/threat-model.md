@@ -50,7 +50,7 @@ myDevToDos control plane and runner on a maintainer-controlled host, connected t
 | T22 | One matrix member passes while its peer is skipped, neutral or never created | Medium / High | Skipped and neutral are failures; the check suites of the head must be completed before CI counts as success; check runs are read on every page | `gates.test.ts`, `post-finish-sync.test.ts` |
 | T23 | A new push after a success is not seen, so an outdated CI result opens the gate | Medium / High | Every sync reads the pull request head from GitHub; a new head moves the item back to Verify and queues a new reviewer run | "sends an item in Review back to Verify…" |
 | T24 | A run is delivered twice, overwritten after it was marked lost, or lost when delivery fails | Medium / Medium | Completion is one transaction with a result fingerprint (identical replay 200 `duplicate`, anything else 409 `run_already_finished`); the runner keeps undelivered results in an outbox; lost runs are expired on a control-plane timer | `finish-run.test.ts`, `bootstrap.test.ts` |
-| T25 | The runner cleans up a directory it does not own, or throws away the agent's work when publishing fails | Medium / High | Only worktree parents with the project's name pattern and a dead owner process are swept; kept workspaces are never removed; a publish failure keeps the worktree and records its path | `review.test.ts` (sweep, keep) |
+| T25 | The runner cleans up a directory it does not own, or throws away the agent's work when publishing fails | Medium / High | Only worktree parents with the project's name pattern, an owner file naming this repository and a dead owner process are swept; the runner never deletes a worktree directory git did not remove; kept workspaces are never removed, with or without a writable keep file; a failed publish keeps the worktree and records its path | `review.test.ts`, `execute-run-implementer.test.ts` |
 
 ## Enforcement matrix
 
@@ -69,7 +69,25 @@ What the code enforces today (checked by tests in `packages/control-plane/src/*.
 | Move to Review arriving with an edited body or without `agent:delegate` | `gate_blocked`, stage stays; judged on the incoming state | `gates.test.ts` |
 | Candidate pull request closed, missing, or in another repository | CI status failure, no check runs read | `post-finish-sync.test.ts` |
 | Finished Actions suite with a job that did not succeed, or a skipped or neutral required check | failure, not pending or success | `post-finish-sync.test.ts`, `gates.test.ts` |
-| Unpublished work of an agent (failed session, failed push) | worktree kept with a keep marker; removed only when it equals its starting commit | `execute-run-implementer.test.ts` |
+| Unpublished work of an agent (failed session, refused token, failed push) | worktree kept with a keep marker; removed only when it equals its starting commit | `execute-run-implementer.test.ts` |
+| Keep file cannot be written | worktree kept anyway; an event says the sweep may remove it after an hour | `execute-run-implementer.test.ts` |
+| Agent committed runner configuration (`.claude/`, `.mcp.json`, `.codex/`, `.agents/`) | run failed `overlay_committed`, worktree kept, nothing published | `execute-run-implementer.test.ts`, `review.test.ts` |
+| No installation token, and no `MDT_PUBLISH_MODE=gh` | run failed `installation_token_refused`; the runner's own `gh` and git credentials are never used as a fallback | `execute-run-implementer.test.ts` |
+| Stale workspace of another repository, or an owner file without a repository | left alone by the sweep | `review.test.ts` |
+| Run result refused by the control plane (403, 404, 413), or reported as already finished (409) | kept under `refused/` of the runner's outbox, one directory per runner name and control plane; entries written to a temporary file and renamed | `outbox.test.ts` |
+| Run result larger than 30 MiB | oldest events left out, `run.events_dropped` event on the run | `outbox.test.ts` |
+| Run result after the run's lease expired | refused 409 `run_lease_expired`; the run is `failed` (`lease_expired`); its events are kept as evidence | `finish-run.test.ts`, `server.test.ts` |
+| Run result with a status outside succeeded, failed, blocked | 400 `invalid_payload` | `finish-run.test.ts`, `server.test.ts` |
+| Verdict for other criteria than the run was assigned (digest stored on the run at claim) | refused `assignment_mismatch`; for criteria the item no longer authorizes, `criteria_changed` | `verdicts.test.ts` |
+| Verdict for a commit other than the reviewer run's head | refused `candidate_mismatch` | `verdicts.test.ts` |
+| Second reviewer verdict for the same item, head and role (duplicate delivery or standalone route) | not stored; the first stays; 409 `verdict_exists` on the standalone route; a missing one is recorded on redelivery | `server.test.ts` |
+| Implementer runner registered with the operator token | accepted only while `MDT_IMPLEMENTER_SETUP_TOKEN` is unset; the registration secret is documented as separate from the operator token | `server.test.ts` |
+| Installation token asked for without a served repository | refused before any request (`GITHUB_REPO is not set`) | `github-app-api.test.ts` |
+| CI read fails on GitHub | a cached success becomes `unknown` and stops counting until a read confirms it; `ci.sync_failed` event | "marks a cached success as unknown…" in `post-finish-sync.test.ts` |
+| Cached CI success older than `MDT_CI_MAX_AGE_MS` (15 minutes) | does not count until GitHub confirms the head again | `gates.test.ts` |
+| Pull request answer that is not the requested pull request, or a check or suite list over 100 pages | `ci.sync_failed`, nothing evaluated | `post-finish-sync.test.ts`, `github-app-api.test.ts` |
+| Actions suite still running, or finished with a job that did not succeed, while every named check concluded | CI pending or failure, never success | `post-finish-sync.test.ts` |
+| Smoke script given a real issue number, or a pull request that is not the fixture | refuses before touching anything (`HOST_ID must be smoke-<16 hex digits>`; the fixture must be an open draft from `smoke/ph1-gate`) | `ph1-gate-api-smoke-remote.sh` |
 | Run result refused by the control plane (403, 404, 413) | kept under `refused/` of the runner's outbox | `outbox.test.ts` |
 | Credential material in the agent environment (`GIT_*`, `SSH_AUTH_SOCK`) | not passed | `review.test.ts` |
 | One failed CI check beside a passed one | failure, not pending | `gates.test.ts` |
@@ -79,7 +97,6 @@ What the code enforces today (checked by tests in `packages/control-plane/src/*.
 | Runner stops renewing a run's lease | run marked `failed` (`lease_expired`); a silent runner loses its runs (`runner_lost`) | `runner-lease.test.ts` |
 | Same run result delivered twice | stored once; second delivery 200 `duplicate` | `finish-run.test.ts` |
 | Verdict on a failed reviewer run | refused, `verdict.refused` event | "records the explicit verdict…" |
-| CI read fails on GitHub | cached state kept, `ci.sync_failed` event | "keeps the cached CI status…" |
 | GitHub refuses the narrowed installation token | `ci.sync_failed` event with the reason, no GitHub read, an accepted run result still answers 200; a runner asking for the token gets 502 `installation_token_refused` | "records a failed token mint…", "answers a refused installation token…" |
 | Caller-supplied CI with the App configured | 409 `ci_ingest_disabled` | "stops taking CI evidence from a caller…" |
 | Container images | built on every pull request; Compose starts without a default token, publishes on loopback, and the stub runner completes a claimed run | CI job `images` |
@@ -95,7 +112,7 @@ Known open points as of Dec 9, 2026:
 - **Public read-only board.** Issue titles and bodies are public on GitHub anyway; run transcripts are published on the public URL. Transcripts are redacted for token patterns; anything else an agent prints is visible. Switch to tailnet-only with `MDT_PUBLIC_MODE=tailnet scripts/hammer/tailscale-funnel.sh` if that is not acceptable.
 - **The callback converter runs `gh` on the host** with the maintainer's login when `MDT_GITHUB_APP_AUTO_CONVERT=1`; the `state` check limits this to registrations started on the host.
 - **Evidence for CI comes from a trusted caller** (`/api/v1/gates/ci`, operator token) only on an instance without the GitHub App; with the App the route answers 409 and the control plane reads check runs itself (webhooks follow in T5.4).
-- **Installation tokens are narrowed, not small.** Each token is asked for only what its caller needs and for the served repository: a reviewer run gets Contents and Pull requests read, an implementer run gets them write, the issue sync gets Issues read, the control plane keeps Checks write ([`docs/github-app.md`](github-app.md#what-one-installation-token-may-do-since-dec-9-2026)). Within that scope the token is the App for one hour. Checks write stays with the control plane, and no token is shown on the board.
+- **Installation tokens are narrowed, not small.** Each token is asked for only what its caller needs and for the served repository (never issued without one): a reviewer run gets Contents and Pull requests read, an implementer run gets them write, the issue sync gets Issues read, the control plane keeps Checks write ([`docs/github-app.md`](github-app.md#what-one-installation-token-may-do-since-dec-9-2026)). Within that scope the token is the App for one hour. Checks write stays with the control plane, and no token is shown on the board.
 - **The host user is the boundary on Hammer.** The agent runs as the same Unix user as the control plane; `.env` is mode 0600 for that user, so a shell command in an agent run can still read it. `.env.runner` removes the key from the agent's environment, not from the file system. T3.2a (container) closes this.
 
 ## Approvals (T0.6 acceptance #2)

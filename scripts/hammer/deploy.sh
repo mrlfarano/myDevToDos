@@ -38,16 +38,34 @@ if [ -d "$DEST" ] && [ ! -d "$DEST/.git" ]; then
   STAGE="$(mktemp -d "$PARENT/.mydevtodos-stage.XXXXXX")"
   git clone --branch "$BRANCH" -- "$REPO_URL" "$STAGE"
   git -C "$STAGE" rev-parse HEAD >/dev/null
+  # The services stop before data/ is copied: database files copied under a writer
+  # are not a consistent copy. They are loaded again by the deploy steps below.
+  stop_service() {
+    local label="$1" gone=0
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || { gone=1; break; }
+      sleep 1
+    done
+    [ "$gone" = 1 ] || echo "warning: $label is still loaded after bootout" >&2
+  }
+  stop_service com.mydevtodos.control-plane
+  stop_service com.mydevtodos.runner
   for f in .env .env.runner github-app.env; do
     [ -f "$DEST/$f" ] && cp "$DEST/$f" "$STAGE/$f" && chmod 600 "$STAGE/$f"
   done
   for d in data logs; do
     [ -d "$DEST/$d" ] && mkdir -p "$STAGE/$d" && cp -R "$DEST/$d/." "$STAGE/$d/"
   done
-  # Two renames in one directory: the old deployment is kept beside the new one.
+  # Two renames in one directory: the old deployment is kept beside the new one, and
+  # it is put back if the staged checkout cannot take its place.
   OLD="$DEST.backup-$(date +%Y%m%d%H%M%S)"
   mv "$DEST" "$OLD"
-  mv "$STAGE" "$DEST"
+  if ! mv "$STAGE" "$DEST"; then
+    mv "$OLD" "$DEST"
+    echo "Deploy stopped: the staged checkout could not be moved into place; the previous deployment is unchanged and its services are stopped. Start them with the deploy script again." >&2
+    exit 1
+  fi
   echo "The previous directory is kept at $OLD. Remove it once the new checkout serves."
 fi
 if [ -d "$DEST/.git" ]; then

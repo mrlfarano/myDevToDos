@@ -28,6 +28,12 @@ BASE="${BASE%/}"
 LIVE_CI="${MDT_SMOKE_LIVE_CI:-0}"
 # Not an issue number: the id of a real card is never this one.
 HOST_ID="${HOST_ID:-smoke-$(openssl rand -hex 8)}"
+# The smoke only ever touches a card it created itself: its identifiers are random and
+# carry the smoke prefix, so no real issue number can be archived by the cleanup below.
+[[ "$HOST_ID" =~ ^smoke-[0-9a-f]{16}$ ]] || {
+  echo "HOST_ID must be smoke-<16 hex digits> (a card the smoke creates); got '$HOST_ID'" >&2
+  exit 2
+}
 WORK="github:${HOST_ID}"
 REV_TOKEN="$(openssl rand -hex 32)"
 RUNNER_ID=""
@@ -58,7 +64,14 @@ if [ "$LIVE_CI" = "1" ]; then
     exit 2
   }
   pull_request="$(gh ${gh_repo[@]+"${gh_repo[@]}"} pr view "$PR_NUMBER" \
-    --json number,url,headRefOid,headRefName,baseRefName)"
+    --json number,url,headRefOid,headRefName,baseRefName,isDraft)"
+  # Whatever number was given, the smoke runs against the fixture only: a draft pull
+  # request from smoke/ph1-gate, which is never merged.
+  [[ "$(echo "$pull_request" | jq -r .isDraft)" == "true" && \
+     "$(echo "$pull_request" | jq -r .headRefName)" == "smoke/ph1-gate" ]] || {
+    echo "Pull request #$PR_NUMBER is not the smoke fixture (an open draft from smoke/ph1-gate)." >&2
+    exit 2
+  }
   HEAD_SHA="$(echo "$pull_request" | jq -r .headRefOid)"
   PR_URL="$(echo "$pull_request" | jq -r .url)"
   PR_BRANCH="$(echo "$pull_request" | jq -r .headRefName)"
@@ -75,7 +88,8 @@ post_issue() { # $1: stage label; operator routes need the setup token
 gate() { json "${BASE}/api/v1/work-items/${WORK}/gate"; }
 
 cleanup() {
-  # Best effort: the card leaves the board and the reviewer identity stops working.
+  # Best effort: the smoke's own card (HOST_ID is checked above) leaves the board and
+  # the reviewer identity it registered stops working.
   curl -s -o /dev/null -X POST "${BASE}/api/v1/work-items/${WORK}/archive" -H "$(operator)" || true
   if [ -n "$RUNNER_ID" ]; then
     curl -s -o /dev/null -X DELETE "${BASE}/api/v1/runners/${RUNNER_ID}" -H "$(operator)" || true

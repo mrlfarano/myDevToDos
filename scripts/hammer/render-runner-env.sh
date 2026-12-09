@@ -6,7 +6,9 @@
 # read the environment of its parent.
 #
 # The runner receives: its own identity and limits, the repository, the model key (the
-# agent needs it), and the one setup token that matches its role.
+# agent needs it), and the one setup token that matches its role. An implementer runner
+# gets MDT_IMPLEMENTER_SETUP_TOKEN (registration only) when .env has it; the operator
+# token is the fallback for hosts set up before that variable existed.
 set -euo pipefail
 ROOT="${MDT_DEPLOY_DEST:-$HOME/dev/work-midnalabs/myDevToDos}"
 ROOT="${ROOT/#\~/$HOME}"
@@ -22,11 +24,13 @@ out="$(mktemp "$ROOT/.env.runner.XXXXXX")"
   for key in RUNNER_PORT MDT_CONTROL_PLANE_URL MDT_RUNNER_NAME MDT_RUNNER_ROLE MDT_REPO_ROOT \
     MDT_RUNNER_STUB MDT_RUNNER_TOKEN MDT_RUNNER_LEASE_MS MDT_HEARTBEAT_MS MDT_PR_BASE \
     MDT_MAX_BUDGET_USD MDT_IMPLEMENTER_MAX_TURNS MDT_REVIEWER_MAX_TURNS MDT_RUNNER_OUTBOX \
-    GITHUB_OWNER GITHUB_REPO ANTHROPIC_API_KEY ANTHROPIC_BASE_URL; do
+    MDT_PUBLISH_MODE GITHUB_OWNER GITHUB_REPO ANTHROPIC_API_KEY ANTHROPIC_BASE_URL; do
     [ -n "${!key:-}" ] && echo "$key=${!key}"
   done
   if [ "$ROLE" = "reviewer" ]; then
     [ -n "${MDT_REVIEWER_SETUP_TOKEN:-}" ] && echo "MDT_REVIEWER_SETUP_TOKEN=$MDT_REVIEWER_SETUP_TOKEN"
+  elif [ -n "${MDT_IMPLEMENTER_SETUP_TOKEN:-}" ]; then
+    echo "MDT_IMPLEMENTER_SETUP_TOKEN=$MDT_IMPLEMENTER_SETUP_TOKEN"
   else
     [ -n "${MDT_RUNNER_SETUP_TOKEN:-}" ] && echo "MDT_RUNNER_SETUP_TOKEN=$MDT_RUNNER_SETUP_TOKEN"
   fi
