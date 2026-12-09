@@ -380,6 +380,68 @@ describe("syncCiForWorkItem", () => {
     storage.db.close();
   });
 
+  it("ignores suites that are not GitHub Actions, such as the gate's own check run", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:97";
+    seedItem(storage, id, "verify");
+    seedPr(storage, id, PR_URL, "head97abc");
+    // mydevtodos/gates is published as in_progress while the gate is pending: its
+    // suite never completes before CI does, and must not hold CI back or fail it.
+    const gateSuite: {
+      id: number;
+      status: string;
+      conclusion: string | null;
+      app: { slug: string };
+    } = {
+      id: 9,
+      status: "in_progress",
+      conclusion: null,
+      app: { slug: "mydevtodos" },
+    };
+    let actions: Record<string, unknown> = {
+      id: 1,
+      status: "completed",
+      conclusion: "success",
+      app: { slug: "github-actions" },
+    };
+    routeFetch((url) => {
+      if (url.includes("/pulls/4")) return prRead("head97abc");
+      if (url.includes("/check-runs")) {
+        return {
+          check_runs: [
+            { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+            { name: "mydevtodos/gates", conclusion: null, app: { slug: "mydevtodos" } },
+          ],
+        };
+      }
+      return { check_suites: [gateSuite, actions] };
+    });
+
+    const cached = () =>
+      (
+        storage.db
+          .prepare(
+            `SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'head97abc'`,
+          )
+          .get(id) as { status: string } | undefined
+      )?.status;
+    await syncCiForWorkItem(storage, id);
+    expect(cached()).toBe("success");
+
+    // An Actions suite still running is not hidden by a completed suite of another app.
+    gateSuite.status = "completed";
+    gateSuite.conclusion = "success";
+    actions = { ...actions, id: 2, status: "queued", conclusion: null };
+    await syncCiForWorkItem(storage, id);
+    expect(cached()).toBe("pending");
+
+    // A failed Actions suite is a failure even beside a successful foreign suite.
+    actions = { ...actions, id: 3, status: "completed", conclusion: "failure" };
+    await syncCiForWorkItem(storage, id);
+    expect(cached()).toBe("failure");
+    storage.db.close();
+  });
+
   it("fails CI when a completed GitHub Actions suite did not succeed", async () => {
     const storage = openStorage(":memory:");
     const id = "github:90";

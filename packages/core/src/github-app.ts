@@ -219,8 +219,13 @@ export async function listCommitCheckSuites(params: {
  * Whether the GitHub Actions suites for a commit are complete. `undefined` means no
  * Actions suite exists for the commit (unknown), `false` means one is still running.
  */
+/** The suites GitHub Actions created for the commit; other apps' suites are not CI. */
+export function githubActionsSuites(suites: CheckSuiteSummary[]): CheckSuiteSummary[] {
+  return suites.filter((suite) => suite.app?.slug === "github-actions");
+}
+
 export function githubActionsSuitesCompleted(suites: CheckSuiteSummary[]): boolean | undefined {
-  const actions = suites.filter((suite) => suite.app?.slug === "github-actions");
+  const actions = githubActionsSuites(suites);
   if (actions.length === 0) return undefined;
   return actions.every((suite) => suite.status === "completed");
 }
