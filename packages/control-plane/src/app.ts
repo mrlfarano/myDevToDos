@@ -2,6 +2,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
+import type { VerdictOutcome } from "@mydevtodos/core";
 import {
   archiveWorkItem,
   authenticateRunner,
@@ -28,11 +29,13 @@ import {
   recordReviewerVerdict,
   refreshCiCacheFromChecks,
   registerRunner,
+  renewRunLease,
   resolveRunnerLeaseMs,
   revokeRunner,
   saveGitHubAppSetupState,
-  submitVerdict,
+  servedRepositoryScope,
   syncCiForWorkItem,
+  TOKEN_PERMISSIONS,
   tokenMatches,
   touchRunner,
   upsertPullRequest,
@@ -95,6 +98,11 @@ function gateView(storage: Storage, workItemId: string) {
     verdict: headSha !== null ? getReviewerVerdict(storage, workItemId, headSha) : null,
   };
 }
+/** Whether a verdict was stored for this reviewer run. */
+function hasVerdictForRun(storage: Storage, runId: string): boolean {
+  return Boolean(storage.db.prepare(`SELECT 1 FROM verdicts WHERE run_id = ? LIMIT 1`).get(runId));
+}
+
 export function buildApp(options: AppOptions): FastifyInstance {
   const { storage, staticRoot, pipelinePath } = options;
   const app = Fastify({ logger: true });
@@ -149,7 +157,12 @@ export function buildApp(options: AppOptions): FastifyInstance {
       const app = readGitHubAppConfigFromEnv();
       if (app) {
         try {
-          token = (await createInstallationAccessToken(app)).token;
+          token = (
+            await createInstallationAccessToken(app, {
+              permissions: TOKEN_PERMISSIONS.issueSync,
+              ...servedRepositoryScope(),
+            })
+          ).token;
         } catch {
           token = undefined;
         }
@@ -274,23 +287,37 @@ export function buildApp(options: AppOptions): FastifyInstance {
       return { ok: true };
     },
   );
-  app.post<{ Querystring: { claim?: string } }>(
-    "/api/v1/runners/heartbeat",
-    async (request, reply) => {
-      const token = bearerToken(request.headers.authorization);
-      if (!token) return reply.status(401).send({ error: "missing_token" });
-      const runner = authenticateRunner(storage, token);
-      if (!runner) return reply.status(401).send({ error: "invalid_token" });
-      // Runs of runners that missed their lease are failed before this runner is touched,
-      // so one heartbeat cannot keep another runner's lost run alive, and the timer in
-      // bootstrap does the same without a heartbeat.
-      expireLostRuns(storage, resolveRunnerLeaseMs());
-      touchRunner(storage, runner.id);
-      // A busy runner sends ?claim=false to renew its lease without taking a second run.
-      const assignment = request.query.claim === "false" ? null : claimNextRun(storage, runner.id);
-      return { runnerId: runner.id, assignment };
-    },
-  );
+  app.post<{
+    Querystring: { claim?: string };
+    Body: { runId?: string; workItemId?: string };
+  }>("/api/v1/runners/heartbeat", async (request, reply) => {
+    const token = bearerToken(request.headers.authorization);
+    if (!token) return reply.status(401).send({ error: "missing_token" });
+    const runner = authenticateRunner(storage, token);
+    if (!runner) return reply.status(401).send({ error: "invalid_token" });
+    const leaseMs = resolveRunnerLeaseMs();
+    // Runs whose lease ended are failed before this runner is touched, so one heartbeat
+    // cannot keep a lost run alive, and the timer in bootstrap does the same without a
+    // heartbeat.
+    expireLostRuns(storage, leaseMs);
+    touchRunner(storage, runner.id);
+    // A run's lease is renewed only by the heartbeat of the runner that owns it and
+    // that names the run.
+    const runId = request.body?.runId;
+    const leaseRenewed =
+      typeof runId === "string" && runId
+        ? renewRunLease(storage, runId, runner.id, leaseMs)
+        : false;
+    // A busy runner sends ?claim=false to renew without taking a second run. A runner
+    // that asks for one item's work gets only that; anything else stays queued.
+    const requested = request.body?.workItemId;
+    const workItemId = typeof requested === "string" && requested ? requested : undefined;
+    const assignment =
+      request.query.claim === "false"
+        ? null
+        : claimNextRun(storage, runner.id, { workItemId, leaseMs });
+    return { runnerId: runner.id, assignment, leaseRenewed };
+  });
   app.post<{
     Params: { runId: string };
     Body: {
@@ -309,7 +336,12 @@ export function buildApp(options: AppOptions): FastifyInstance {
         branch: string;
         base?: string | null;
       };
-      verdict?: { verdict: "pass" | "fail"; commitSha: string; details?: string };
+      verdict?: {
+        verdict: "pass" | "fail";
+        commitSha: string;
+        details?: string;
+        criteriaSha256?: string;
+      };
     };
   }>(
     "/api/v1/runs/:runId/complete",
@@ -336,7 +368,34 @@ export function buildApp(options: AppOptions): FastifyInstance {
       if (run.runner_id !== runner.id) {
         return reply.status(403).send({ error: "run_not_owned" });
       }
-      const outcome = finishRun(storage, request.params.runId, run.work_item_id, request.body);
+      // The verdict is an explicit field bound to a commit; nothing is inferred from
+      // transcript text. A verdict counts only from a successful run for the commit the
+      // runner was handed. It is stored in the same transaction as the run's end, so a
+      // result is never half-recorded; a redelivered result repairs a verdict that an
+      // earlier delivery could not write.
+      const stored: { verdict: VerdictOutcome | null } = { verdict: null };
+      const outcome = finishRun(
+        storage,
+        request.params.runId,
+        run.work_item_id,
+        request.body,
+        (result) => {
+          if (!request.body.verdict) return;
+          if (result.duplicate && result.status !== "succeeded") return;
+          if (result.duplicate && hasVerdictForRun(storage, request.params.runId)) return;
+          stored.verdict = recordReviewerVerdict(
+            storage,
+            runner,
+            run.work_item_id,
+            request.body.verdict,
+            {
+              runStatus: result.duplicate ? "succeeded" : request.body.status,
+              candidateSha: run.head_sha,
+              runId: request.params.runId,
+            },
+          );
+        },
+      );
       if (!outcome.ok) {
         return reply.status(outcome.error === "run_not_found" ? 404 : 409).send({
           error: outcome.error,
@@ -344,21 +403,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
         });
       }
       if (outcome.duplicate) return { ok: true, duplicate: true };
-      // The verdict is an explicit field bound to a commit; nothing is inferred from
-      // transcript text. A verdict counts only from a successful run for the commit the
-      // runner was handed.
-      const verdict = recordReviewerVerdict(
-        storage,
-        runner,
-        run.work_item_id,
-        request.body.verdict,
-        {
-          runStatus: request.body.status,
-          candidateSha: run.head_sha,
-        },
-      );
       await syncCiForWorkItem(storage, run.work_item_id);
-      return verdict?.accepted ? { ok: true, verdict } : { ok: true };
+      return stored.verdict?.accepted ? { ok: true, verdict: stored.verdict } : { ok: true };
     },
   );
   app.post("/api/v1/github/installation-token", async (request, reply) => {
@@ -366,19 +412,28 @@ export function buildApp(options: AppOptions): FastifyInstance {
     if (!token) return reply.status(401).send({ error: "missing_token" });
     const runner = authenticateRunner(storage, token);
     if (!runner) return reply.status(401).send({ error: "invalid_token" });
-    // Installation tokens carry the App's full permissions. A runner gets one only
-    // while it is executing a run, never for merely being registered.
+    // A runner gets an installation token only while it is executing a run, never for
+    // merely being registered, and the token is narrowed to what that run needs: a
+    // reviewer reads, an implementer writes branches and pull requests.
     const active = storage.db
-      .prepare(`SELECT COUNT(*) AS n FROM runs WHERE runner_id = ? AND status = 'running'`)
-      .get(runner.id) as { n: number };
-    if (active.n === 0) {
+      .prepare(
+        `SELECT role FROM runs WHERE runner_id = ? AND status = 'running' ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(runner.id) as { role: string | null } | undefined;
+    if (!active) {
       return reply.status(403).send({ error: "no_active_run" });
     }
     const config = readGitHubAppConfigFromEnv();
     if (!config) {
       return reply.status(503).send({ error: "github_app_not_configured" });
     }
-    const installation = await createInstallationAccessToken(config);
+    const installation = await createInstallationAccessToken(config, {
+      permissions:
+        active.role === "reviewer"
+          ? TOKEN_PERMISSIONS.reviewerRun
+          : TOKEN_PERMISSIONS.implementerRun,
+      ...servedRepositoryScope(),
+    });
     return { token: installation.token, expiresAt: installation.expiresAt };
   });
 
@@ -391,7 +446,10 @@ export function buildApp(options: AppOptions): FastifyInstance {
       return reply.status(503).send({ error: "github_app_not_configured" });
     }
     try {
-      const installation = await createInstallationAccessToken(config);
+      const installation = await createInstallationAccessToken(config, {
+        permissions: TOKEN_PERMISSIONS.controlPlane,
+        ...servedRepositoryScope(),
+      });
       return { ok: true, expiresAt: installation.expiresAt };
     } catch (error) {
       return reply.status(502).send({
@@ -413,22 +471,38 @@ export function buildApp(options: AppOptions): FastifyInstance {
     const runner = authenticateRunner(storage, token);
     if (!runner) return reply.status(401).send({ error: "invalid_token" });
     // Standalone verdicts are the fallback for a runner that could not deliver the run
-    // result; they are accepted only from a reviewer that holds a running run on the item.
-    const holds = storage.db
+    // result. They are accepted only from a reviewer whose own run on the item finished
+    // successfully, and they are bound to that run and its candidate like a verdict that
+    // arrived with the result.
+    const run = storage.db
       .prepare(
-        `SELECT COUNT(*) AS n FROM runs WHERE runner_id = ? AND work_item_id = ? AND status = 'running' AND role = 'reviewer'`,
+        `SELECT id, head_sha FROM runs WHERE runner_id = ? AND work_item_id = ? AND status = 'succeeded' AND role = 'reviewer' ORDER BY updated_at DESC LIMIT 1`,
       )
-      .get(runner.id, request.body.workItemId) as { n: number };
-    if (holds.n === 0) return reply.status(403).send({ error: "no_reviewer_run" });
-    const result = submitVerdict(
+      .get(runner.id, request.body.workItemId) as
+      | { id: string; head_sha: string | null }
+      | undefined;
+    if (!run) {
+      const unfinished = storage.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM runs WHERE runner_id = ? AND work_item_id = ? AND status = 'running' AND role = 'reviewer'`,
+        )
+        .get(runner.id, request.body.workItemId) as { n: number };
+      return reply
+        .status(403)
+        .send({ error: unfinished.n > 0 ? "reviewer_run_not_finished" : "no_reviewer_run" });
+    }
+    const result = recordReviewerVerdict(
       storage,
       runner,
       request.body.workItemId,
-      request.body.commitSha,
-      request.body.verdict,
-      request.body.details,
+      {
+        verdict: request.body.verdict,
+        commitSha: request.body.commitSha,
+        details: request.body.details,
+      },
+      { runStatus: "succeeded", candidateSha: run.head_sha, runId: run.id },
     );
-    if (!result.ok) return reply.status(403).send({ error: result.error });
+    if (!result?.accepted) return reply.status(403).send({ error: result?.reason ?? "refused" });
     await syncCiForWorkItem(storage, request.body.workItemId);
     return { ok: true };
   });

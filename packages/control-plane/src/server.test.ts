@@ -199,7 +199,7 @@ roles:
     storage.db
       .prepare(
         `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
-         VALUES (?, 8, 'https://example/pr/8', 'head88', 'mdt/88', datetime('now'))`,
+         VALUES (?, 8, 'https://example/pr/8', 'head88abc', 'mdt/88', datetime('now'))`,
       )
       .run(workItemId);
     await app.inject({
@@ -208,27 +208,45 @@ roles:
       headers: OPERATOR,
       payload: {
         workItemId,
-        headSha: "head88",
+        headSha: "head88abc",
         checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
       },
     });
-    // A standalone verdict is accepted only from a reviewer that holds a running
-    // run on the item; posting the issue into Verify queued that run.
+    // A standalone verdict is accepted only from a reviewer whose own run on the item
+    // finished successfully; posting the issue into Verify queued that run.
     const refusedWithoutRun = await app.inject({
       method: "POST",
       url: "/api/v1/verdicts",
       headers: { authorization: "Bearer rev-secret" },
-      payload: { workItemId, commitSha: "head88", verdict: "pass" },
+      payload: { workItemId, commitSha: "head88abc", verdict: "pass" },
     });
     expect(refusedWithoutRun.statusCode).toBe(403);
     expect((refusedWithoutRun.json() as { error: string }).error).toBe("no_reviewer_run");
     const held = await claimFirstRun("rev-secret");
     expect(held?.workItemId).toBe(workItemId);
+    // While the reviewer is still working, its verdict does not exist yet.
+    const refusedWhileRunning = await app.inject({
+      method: "POST",
+      url: "/api/v1/verdicts",
+      headers: { authorization: "Bearer rev-secret" },
+      payload: { workItemId, commitSha: "head88abc", verdict: "pass" },
+    });
+    expect(refusedWhileRunning.statusCode).toBe(403);
+    expect((refusedWhileRunning.json() as { error: string }).error).toBe(
+      "reviewer_run_not_finished",
+    );
+    const finished = await app.inject({
+      method: "POST",
+      url: `/api/v1/runs/${held?.runId}/complete`,
+      headers: { authorization: "Bearer rev-secret" },
+      payload: { status: "succeeded", headSha: "head88abc" },
+    });
+    expect(finished.statusCode).toBe(200);
     const verdict = await app.inject({
       method: "POST",
       url: "/api/v1/verdicts",
       headers: { authorization: "Bearer rev-secret" },
-      payload: { workItemId, commitSha: "head88", verdict: "pass" },
+      payload: { workItemId, commitSha: "head88abc", verdict: "pass" },
     });
     expect(verdict.statusCode).toBe(200);
     const entered = await app.inject({
@@ -1095,5 +1113,220 @@ roles:
       else process.env.MDT_REPO_ROOT = previousRoot;
       rmSync(repoRoot, { recursive: true, force: true });
     }
+  });
+
+  it("repairs a missing verdict when a run result is delivered again", async () => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      `
+version: 0
+stages:
+  - name: Verify
+    kind: mixed
+    role: reviewer
+  - name: Review
+    kind: manual
+roles:
+  reviewer:
+    runtime: claude-code
+`,
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    const workItemId = "github:91";
+    const headSha = "head91abc";
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: REVIEWER_OPERATOR,
+      payload: { name: "rev", token: "rev-secret", runnerRole: "reviewer" },
+    });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/integrations/github/issues",
+      headers: OPERATOR,
+      payload: {
+        host: "github",
+        hostId: "91",
+        title: "Redelivery",
+        body: "Criteria",
+        labels: ["agent:delegate", "stage:verify"],
+      },
+    });
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 9, 'https://example/pr/9', ?, 'mdt/91', datetime('now'))`,
+      )
+      .run(workItemId, headSha);
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/gates/ci",
+      headers: OPERATOR,
+      payload: {
+        workItemId,
+        headSha,
+        checks: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+      },
+    });
+    const held = await claimFirstRun("rev-secret");
+    const runnerHeaders = { authorization: "Bearer rev-secret" };
+    const deliver = () =>
+      app.inject({
+        method: "POST",
+        url: `/api/v1/runs/${held?.runId}/complete`,
+        headers: runnerHeaders,
+        payload: { status: "succeeded", headSha, verdict: { verdict: "pass", commitSha: headSha } },
+      });
+
+    const first = await deliver();
+    expect(first.statusCode).toBe(200);
+    expect((first.json() as { verdict?: { accepted: boolean } }).verdict?.accepted).toBe(true);
+    // The result was stored but the verdict was not (a crash between the two writes).
+    storage.db.prepare(`DELETE FROM verdicts`).run();
+
+    const again = await deliver();
+
+    expect(again.statusCode).toBe(200);
+    expect((again.json() as { duplicate: boolean }).duplicate).toBe(true);
+    const stored = storage.db
+      .prepare(`SELECT verdict, run_id FROM verdicts WHERE work_item_id = ? AND commit_sha = ?`)
+      .all(workItemId, headSha) as { verdict: string; run_id: string | null }[];
+    expect(stored).toEqual([{ verdict: "pass", run_id: held?.runId }]);
+  });
+
+  it("renews a run's lease only from the heartbeat of the runner that owns it", async () => {
+    const previousLease = process.env.MDT_RUNNER_LEASE_MS;
+    try {
+      const storage = openStorage(":memory:");
+      loadPipelineFromString(
+        storage,
+        `
+version: 0
+stages:
+  - name: Build
+    kind: agent
+    role: implementer
+roles:
+  implementer:
+    runtime: claude-code
+`,
+      );
+      app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/runners/register",
+        headers: OPERATOR,
+        payload: { name: "owner", token: "owner-token" },
+      });
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/runners/register",
+        headers: OPERATOR,
+        payload: { name: "other", token: "other-token" },
+      });
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/integrations/github/issues",
+        headers: OPERATOR,
+        payload: {
+          host: "github",
+          hostId: "92",
+          title: "Lease",
+          body: "Criteria",
+          labels: ["agent:delegate", "stage:build"],
+        },
+      });
+      const held = await claimFirstRun("owner-token");
+      expect(held?.workItemId).toBe("github:92");
+      const deadline = () =>
+        (
+          storage.db
+            .prepare(`SELECT lease_expires_at FROM runs WHERE id = ?`)
+            .get(held?.runId ?? "") as {
+            lease_expires_at: string;
+          }
+        ).lease_expires_at;
+      const claimedAt = deadline();
+      const beat = (token: string, payload: Record<string, unknown>) =>
+        app.inject({
+          method: "POST",
+          url: "/api/v1/runners/heartbeat?claim=false",
+          headers: { authorization: `Bearer ${token}` },
+          payload,
+        });
+
+      // Another runner cannot extend the lease, and an unknown run id renews nothing.
+      process.env.MDT_RUNNER_LEASE_MS = "120000";
+      const stranger = await beat("other-token", { runId: held?.runId });
+      expect((stranger.json() as { leaseRenewed: boolean }).leaseRenewed).toBe(false);
+      expect(deadline()).toBe(claimedAt);
+      const unknown = await beat("owner-token", { runId: "no-such-run" });
+      expect((unknown.json() as { leaseRenewed: boolean }).leaseRenewed).toBe(false);
+
+      const own = await beat("owner-token", { runId: held?.runId });
+
+      expect((own.json() as { leaseRenewed: boolean }).leaseRenewed).toBe(true);
+      expect(Date.parse(deadline())).toBeGreaterThan(Date.parse(claimedAt));
+    } finally {
+      if (previousLease === undefined) delete process.env.MDT_RUNNER_LEASE_MS;
+      else process.env.MDT_RUNNER_LEASE_MS = previousLease;
+    }
+  });
+
+  it("claims only the requested item's work", async () => {
+    const storage = openStorage(":memory:");
+    loadPipelineFromString(
+      storage,
+      `
+version: 0
+stages:
+  - name: Build
+    kind: agent
+    role: implementer
+roles:
+  implementer:
+    runtime: claude-code
+`,
+    );
+    app = buildApp({ storage, staticRoot: "/tmp/mydevtodos-missing-web" });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/runners/register",
+      headers: OPERATOR,
+      payload: { name: "one", token: "one-token" },
+    });
+    for (const hostId of ["93", "94"]) {
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/integrations/github/issues",
+        headers: OPERATOR,
+        payload: {
+          host: "github",
+          hostId,
+          title: `Item ${hostId}`,
+          body: "Criteria",
+          labels: ["agent:delegate", "stage:build"],
+        },
+      });
+    }
+    const beat = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/runners/heartbeat",
+        headers: { authorization: "Bearer one-token" },
+        payload,
+      });
+
+    const asked = await beat({ workItemId: "github:94" });
+    expect(
+      (asked.json() as { assignment: { workItemId: string } | null }).assignment?.workItemId,
+    ).toBe("github:94");
+    const next = await beat({});
+    expect(
+      (next.json() as { assignment: { workItemId: string } | null }).assignment?.workItemId,
+    ).toBe("github:93");
+    const none = await beat({ workItemId: "github:95" });
+    expect((none.json() as { assignment: unknown }).assignment).toBeNull();
   });
 });

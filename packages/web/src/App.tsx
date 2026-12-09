@@ -46,10 +46,15 @@ export function App() {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.json() as Promise<Health>;
       }),
-      fetch("/api/v1/work-items").then(
-        (response) => response.json() as Promise<{ items: WorkItem[] }>,
-      ),
-      fetch("/api/v1/runs").then((response) => response.json() as Promise<{ runs: Run[] }>),
+      // An error body is not a list: a refused read (401, 503) shows as the error it is.
+      fetch("/api/v1/work-items").then((response) => {
+        if (!response.ok) throw new Error(`work items: HTTP ${response.status}`);
+        return response.json() as Promise<{ items: WorkItem[] }>;
+      }),
+      fetch("/api/v1/runs").then((response) => {
+        if (!response.ok) throw new Error(`runs: HTTP ${response.status}`);
+        return response.json() as Promise<{ runs: Run[] }>;
+      }),
     ])
       .then(([healthBody, workBody, runBody]) => {
         setHealth(healthBody);

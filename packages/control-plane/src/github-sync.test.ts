@@ -59,6 +59,27 @@ describe("github-sync", () => {
     expect(issues.every((item) => item.host === "github" && item.observedAt)).toBe(true);
   });
 
+  it("refuses to return part of a list longer than the page limit", async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls += 1;
+        const first = (calls - 1) * 100 + 1;
+        return page(
+          Array.from({ length: 100 }, (_, i) => issue(first + i)),
+          `<https://api.github.com/repos/o/r/issues?state=open&per_page=100&page=${calls + 1}>; rel="next"`,
+        );
+      }),
+    );
+
+    // A partial list would move or hide items the sync never saw: the sync fails instead.
+    await expect(fetchOpenIssues({ token: "t", owner: "o", repo: "r" })).rejects.toThrow(
+      "more than 100 pages",
+    );
+    expect(calls).toBe(100);
+  });
+
   it("stops reading when GitHub does not answer the issue list", async () => {
     vi.stubGlobal(
       "fetch",
