@@ -71,6 +71,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # Compose has no default setup token; `up` and `down` both need one, so it is
+      # set for the whole job. This value lives as long as the job.
+      MDT_RUNNER_SETUP_TOKEN: ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Build both images
@@ -78,9 +82,6 @@ jobs:
           docker build -f docker/control-plane.Dockerfile -t mydevtodos/control-plane:ci .
           docker build -f docker/runner.Dockerfile -t mydevtodos/runner:ci .
       - name: Start the stack, read both health endpoints, and run one claim
-        # The token is required and has no default; this one lives for the job.
-        env:
-          MDT_RUNNER_SETUP_TOKEN: ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           docker compose up -d --wait
           curl -fsS http://127.0.0.1:8080/health
