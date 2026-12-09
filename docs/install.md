@@ -7,7 +7,8 @@ This document describes the **current** developer and Docker install. The under-
 ```bash
 git clone https://github.com/mrlfarano/myDevToDos.git
 cd myDevToDos
-MDT_RUNNER_SETUP_TOKEN=$(openssl rand -hex 16) docker compose up --build
+export MDT_RUNNER_SETUP_TOKEN="$(openssl rand -hex 16)"   # no default; keep it for the commands below
+docker compose up --build
 ```
 
 `MDT_RUNNER_SETUP_TOKEN` has no default: Compose refuses to start without it (an `.env` file beside `docker-compose.yml` works too). It authorizes operator routes and lets the runner register. Both ports are published on `127.0.0.1` only.
