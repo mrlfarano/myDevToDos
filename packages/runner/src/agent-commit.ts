@@ -3,6 +3,36 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Whether the worktree holds work on top of the commit it started from, committed by
+ * anyone or still uncommitted. Runner configuration (`.claude`, `.mcp.json`, `.codex`,
+ * `.agents`) is not work.
+ */
+export async function hasUnpublishedChanges(
+  worktreePath: string,
+  baseSha: string,
+): Promise<boolean> {
+  const git = (args: string[]) =>
+    execFileAsync("git", [...NO_HOOKS, ...args], {
+      cwd: worktreePath,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  const { stdout: committed } = await git(["diff", "--name-only", `${baseSha}..HEAD`]);
+  if (committed.trim().length > 0) return true;
+  const { stdout: status } = await git([
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+    "--",
+    ".",
+    ":(exclude).claude",
+    ":(exclude).mcp.json",
+    ":(exclude).codex",
+    ":(exclude).agents",
+  ]);
+  return status.trim().length > 0;
+}
+
 /** Author of candidate commits made on behalf of an agent run. */
 export const AGENT_AUTHOR = { name: "myDevToDos Agent", email: "agent@mydevtodos.invalid" };
 
@@ -27,6 +57,7 @@ export type CommitOutcome = {
 export async function commitAgentChanges(
   worktreePath: string,
   message: string,
+  baseSha: string | null = null,
 ): Promise<CommitOutcome> {
   const git = (args: string[]) =>
     execFileAsync("git", [...NO_HOOKS, ...args], {
@@ -45,22 +76,31 @@ export async function commitAgentChanges(
   ]);
   // Only what is staged counts: runner configuration stays untracked in the worktree.
   const { stdout: staged } = await git(["diff", "--cached", "--name-only"]);
-  const changedFiles = staged.split("\n").filter(Boolean).length;
-  if (changedFiles === 0) {
-    const { stdout } = await git(["rev-parse", "HEAD"]);
-    return { committed: false, headSha: stdout.trim(), changedFiles: 0 };
+  const uncommitted = staged.split("\n").filter(Boolean);
+  if (uncommitted.length > 0) {
+    const body = `${message}\n\nSigned-off-by: ${AGENT_AUTHOR.name} <${AGENT_AUTHOR.email}>`;
+    await git([
+      `-c`,
+      `user.name=${AGENT_AUTHOR.name}`,
+      `-c`,
+      `user.email=${AGENT_AUTHOR.email}`,
+      "commit",
+      "--quiet",
+      "--message",
+      body,
+    ]);
   }
-  const body = `${message}\n\nSigned-off-by: ${AGENT_AUTHOR.name} <${AGENT_AUTHOR.email}>`;
-  await git([
-    `-c`,
-    `user.name=${AGENT_AUTHOR.name}`,
-    `-c`,
-    `user.email=${AGENT_AUTHOR.email}`,
-    "commit",
-    "--quiet",
-    "--message",
-    body,
-  ]);
   const { stdout } = await git(["rev-parse", "HEAD"]);
-  return { committed: true, headSha: stdout.trim(), changedFiles };
+  const headSha = stdout.trim();
+  // With the starting commit the candidate is everything on top of it, committed by the
+  // runner or already by the agent: an agent that committed its work did produce a
+  // candidate. Without it, only what the runner just committed counts.
+  const changed =
+    baseSha === null
+      ? uncommitted
+      : (await git(["diff", "--name-only", `${baseSha}..${headSha}`])).stdout
+          .split("\n")
+          .filter(Boolean);
+  if (changed.length === 0) return { committed: false, headSha, changedFiles: 0 };
+  return { committed: true, headSha, changedFiles: changed.length };
 }

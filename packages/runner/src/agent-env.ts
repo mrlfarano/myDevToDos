@@ -21,8 +21,9 @@ const AGENT_ENV_ALLOWLIST = [
   /^CLAUDE_CONFIG_DIR$/,
   /^HTTPS?_PROXY$/i,
   /^NO_PROXY$/i,
-  /^SSH_AUTH_SOCK$/,
-  /^GIT_/,
+  // Deliberately absent: the SSH agent socket and every GIT_* variable of the runner's
+  // own environment. An agent works on a checkout the runner prepared; it never needs a
+  // credential to reach GitHub, and inheriting one would let it push or read elsewhere.
 ];
 
 export function buildAgentEnv(

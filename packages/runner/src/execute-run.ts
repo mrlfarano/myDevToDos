@@ -1,6 +1,6 @@
 import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
-import { commitAgentChanges } from "./agent-commit.js";
+import { commitAgentChanges, hasUnpublishedChanges } from "./agent-commit.js";
 import { pushBranchAndOpenDraftPr } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
 import { writePreparedClaudeConfig } from "./prepared-settings.js";
@@ -159,8 +159,25 @@ export async function executeRun(
       branch: workspace.branch,
       events,
     };
+    // Nothing the agent wrote is deleted unpublished. A worktree that holds changes on
+    // top of the commit it started from is kept, whatever ended the run, until a person
+    // removes its keep file.
+    const keepUnpublished = async (reason: string, message: string): Promise<boolean> => {
+      if (!workspace || !(await hasUnpublishedChanges(workspace.path, workspace.baseSha))) {
+        return false;
+      }
+      const parent = await keepWorkspace(workspace.path, `${reason}: ${message}`).catch(() => null);
+      kept = parent !== null;
+      return kept;
+    };
     if (result.status !== "succeeded") {
-      return { ...base, status: "failed", headSha: null, workspacePath: null };
+      await keepUnpublished("agent_session_failed", "The agent session did not succeed.");
+      return {
+        ...base,
+        status: "failed",
+        headSha: null,
+        workspacePath: kept ? workspace.path : null,
+      };
     }
     if (!owner || !repo) {
       events.push({
@@ -169,6 +186,10 @@ export async function executeRun(
           message:
             "The agent finished, but GITHUB_OWNER and GITHUB_REPO are not set on this runner, so no candidate was published.",
           reason: "publish_not_configured",
+          workspaceKept: await keepUnpublished(
+            "publish_not_configured",
+            "GITHUB_OWNER and GITHUB_REPO are not set on this runner.",
+          ),
         },
       });
       return {
@@ -176,7 +197,7 @@ export async function executeRun(
         status: "failed",
         blockedReason: "publish_not_configured",
         headSha: null,
-        workspacePath: null,
+        workspacePath: kept ? workspace.path : null,
       };
     }
 
@@ -188,6 +209,7 @@ export async function executeRun(
       const commit = await commitAgentChanges(
         workspace.path,
         `Work item #${assignment.hostId}: ${assignment.title}`,
+        workspace.baseSha,
       );
       events.push({
         eventType: "candidate.committed",
@@ -231,17 +253,11 @@ export async function executeRun(
     } catch (error) {
       const reason = error instanceof PublishError ? error.reason : "publish_failed";
       const message = redactSecrets(describe(error));
-      const keep = reason === "publish_failed";
-      if (keep) {
-        const parent = await keepWorkspace(workspace.path, `${reason}: ${message}`).catch(
-          () => null,
-        );
-        kept = parent !== null;
-      }
+      await keepUnpublished(reason, message);
       events.push({
         eventType: "error",
         payload: {
-          message: keep
+          message: kept
             ? `${message} The worktree was kept at ${workspace.path} (branch ${workspace.branch}); remove its keep file to let the runner sweep it.`
             : message,
           reason,

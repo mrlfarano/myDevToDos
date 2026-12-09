@@ -94,6 +94,10 @@ describe("agent environment", () => {
         GITHUB_TOKEN: "ghp_token",
         LD_PRELOAD: "/tmp/evil.so",
         NODE_OPTIONS: "--require=/tmp/evil.js",
+        // Neither a Git credential helper nor an SSH agent reaches the agent.
+        SSH_AUTH_SOCK: "/tmp/agent.sock",
+        GIT_CONFIG_COUNT: "2",
+        GIT_ASKPASS: "/tmp/ask-pass",
       },
       { CLAUDE_CONFIG_DIR: "/tmp/claude-config" },
     );
@@ -201,7 +205,9 @@ describe("stale workspace sweep", () => {
     await utimes(foreign, hourAgo, hourAgo);
 
     const removed = await sweepStaleWorkspaces(repo, 60 * 60 * 1000);
-    expect(removed).toEqual([old.path]);
+    // Other leftovers of this machine may go too; what matters is what stays.
+    expect(removed).toContain(old.path);
+    for (const path of [fresh.path, kept.path, foreign]) expect(removed).not.toContain(path);
     await expect(stat(old.path)).rejects.toThrow();
     await expect(stat(oldParent)).rejects.toThrow();
     expect((await stat(fresh.path)).isDirectory()).toBe(true);
@@ -251,6 +257,44 @@ describe("candidate commit", () => {
     const again = await commitAgentChanges(workspace.path, "Work item #4: add the answer");
     expect(again.committed).toBe(false);
     expect(again.headSha).toBe(outcome.headSha);
+  });
+
+  it("counts work the agent committed itself as a candidate, compared to the starting commit", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-56666666", "github:6");
+    await writeFile(join(workspace.path, "agent.ts"), "export const answer = 42;\n");
+    const agentGit = (args: string[]) =>
+      execFileAsync(
+        "git",
+        ["-c", "user.name=Some Agent", "-c", "user.email=someone@example.invalid", ...args],
+        { cwd: workspace.path },
+      );
+    await agentGit(["add", "agent.ts"]);
+    await agentGit(["commit", "--quiet", "--message", "work the agent committed itself"]);
+    const agentHead = (
+      await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: workspace.path })
+    ).stdout.trim();
+
+    const outcome = await commitAgentChanges(
+      workspace.path,
+      "Work item #6: answer",
+      workspace.baseSha,
+    );
+
+    expect(outcome).toEqual({ committed: true, headSha: agentHead, changedFiles: 1 });
+    // The agent's commit is left as it is: one author, one sign-off line of its own.
+    const { stdout: body } = await execFileAsync("git", ["log", "--format=%B", "-1"], {
+      cwd: workspace.path,
+    });
+    expect(body).toContain("work the agent committed itself");
+    expect(body).not.toContain("Work item #6");
+    // A worktree that equals its starting commit has no candidate, whatever is committed.
+    const clean = await createRunWorkspace(repo, "run-57777777", "github:7");
+    expect(await commitAgentChanges(clean.path, "Work item #7: nothing", clean.baseSha)).toEqual({
+      committed: false,
+      headSha: clean.baseSha,
+      changedFiles: 0,
+    });
   });
 
   it("marks a kept workspace so that the sweep leaves it alone", async () => {

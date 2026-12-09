@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { RunAssignment } from "@mydevtodos/core";
 import type { HealthStatus } from "@mydevtodos/protocol";
 import { executeRun } from "./execute-run.js";
@@ -32,10 +32,16 @@ const SETUP_TOKEN_NAME =
 const STUB_RUNS = process.env.MDT_RUNNER_STUB === "1";
 /**
  * Every run result is written here before its first delivery attempt. A result the
- * control plane has not accepted stays in the directory and is delivered again on the
- * next tick, before the runner takes new work.
+ * control plane has not taken yet stays in the directory and is delivered again on the
+ * next tick, before the runner takes new work. The directory belongs to one runner
+ * identity: runners sharing a machine never deliver each other's results.
  */
-const OUTBOX_DIR = process.env.MDT_RUNNER_OUTBOX ?? join(tmpdir(), "mydevtodos-runner-outbox");
+const OUTBOX_DIR = join(
+  process.env.MDT_RUNNER_OUTBOX ?? join(tmpdir(), "mydevtodos-runner-outbox"),
+  RUNNER_NAME.replace(/[^A-Za-z0-9_.-]+/g, "-") || "runner",
+);
+/** Results the control plane refused for good, kept as the record of that work. */
+const REFUSED_DIR = join(OUTBOX_DIR, "refused");
 
 /** A condition the runner cannot recover from by retrying. */
 class FatalRunnerError extends Error {
@@ -50,6 +56,8 @@ let runnerSessionToken: string | null = null;
 /** One run at a time per runner process: a second claim would wait behind the first. */
 let busy = false;
 let claiming = false;
+/** The run this runner is executing; its lease is renewed while the runner is busy. */
+let activeRunId: string | null = null;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -165,6 +173,24 @@ async function postRunResult(
   return delivery;
 }
 
+/**
+ * An accepted result leaves the outbox. A refused one moves to `refused/`: the control
+ * plane will not take it again, and deleting it would erase the only record of the work.
+ */
+async function settleDelivered(file: string, runId: string, delivery: Delivery): Promise<void> {
+  if (delivery.status === 200 || delivery.status === 409) {
+    await rm(file, { force: true });
+    console.log(`delivered a stored result for run ${runId} (HTTP ${delivery.status})`);
+    return;
+  }
+  await mkdir(REFUSED_DIR, { recursive: true, mode: 0o700 });
+  const kept = join(REFUSED_DIR, basename(file));
+  await rename(file, kept).catch(() => undefined);
+  console.warn(
+    `run complete for ${runId} was refused (HTTP ${delivery.status}); the result is kept at ${kept}`,
+  );
+}
+
 async function saveToOutbox(runId: string, body: Record<string, unknown>): Promise<string | null> {
   try {
     await mkdir(OUTBOX_DIR, { recursive: true, mode: 0o700 });
@@ -204,14 +230,15 @@ async function replayOutbox(): Promise<void> {
       runId = parsed.runId;
       body = parsed.body as Record<string, unknown>;
     } catch (error) {
-      console.error(`outbox entry ${name} is unreadable and was removed: ${describe(error)}`);
-      await rm(file, { force: true });
+      // Set aside, not deleted: what it holds is still the record of a run.
+      console.error(`outbox entry ${name} is unreadable and was set aside: ${describe(error)}`);
+      await mkdir(REFUSED_DIR, { recursive: true, mode: 0o700 });
+      await rename(file, join(REFUSED_DIR, `${name}.unreadable`)).catch(() => undefined);
       continue;
     }
     const delivery = await deliverOnce(runId, RUNNER_TOKEN, body);
     if (delivery.final) {
-      await rm(file, { force: true });
-      console.log(`delivered a stored result for run ${runId} (HTTP ${delivery.status})`);
+      await settleDelivered(file, runId, delivery);
       continue;
     }
     console.error(
@@ -220,6 +247,8 @@ async function replayOutbox(): Promise<void> {
     throw new OutboxUndeliveredError();
   }
 }
+
+export { replayOutbox };
 
 class OutboxUndeliveredError extends Error {
   constructor() {
@@ -236,9 +265,9 @@ async function deliverResult(
   const file = await saveToOutbox(runId, body);
   const delivery = await postRunResult(runId, token, body);
   if (delivery.final) {
-    if (file) await rm(file, { force: true }).catch(() => undefined);
-    if (delivery.status !== 200) {
-      console.warn(`run complete for ${runId} answered HTTP ${delivery.status} (final)`);
+    if (file) await settleDelivered(file, runId, delivery).catch(() => undefined);
+    if (!file && delivery.status !== 200 && delivery.status !== 409) {
+      console.warn(`run complete for ${runId} was refused (HTTP ${delivery.status})`);
     }
     return;
   }
@@ -265,7 +294,11 @@ async function runAssignment(assignment: RunAssignment, token: string): Promise<
       workspacePath: result.workspacePath,
       events: result.events,
       pullRequest: result.pullRequest,
-      verdict: result.verdict,
+      // The verdict carries the criteria the run was given: the control plane stores it
+      // only while those are still the item's authorized criteria.
+      verdict: result.verdict
+        ? { ...result.verdict, criteriaSha256: assignment.criteriaSha256 }
+        : undefined,
     });
     console.log(`runner completed run ${assignment.runId}: ${result.status}`);
   } catch (error) {
@@ -277,11 +310,15 @@ async function runAssignment(assignment: RunAssignment, token: string): Promise<
   }
 }
 
-/** Renews the lease of a busy runner without taking a second run. */
-async function leaseOnce(): Promise<void> {
+/** Renews the lease of the running run without taking a second one. */
+async function leaseOnce(runId: string | null): Promise<void> {
   try {
     const token = await ensureRegistered();
-    const response = await api("/api/v1/runners/heartbeat?claim=false", { method: "POST", token });
+    const response = await api("/api/v1/runners/heartbeat?claim=false", {
+      method: "POST",
+      token,
+      body: runId ? { runId } : undefined,
+    });
     if (!response.ok) {
       console.error(`lease heartbeat failed: HTTP ${response.status}`);
     }
@@ -313,10 +350,12 @@ async function claimOnce(): Promise<void> {
     const assignment = body.assignment;
     if (!assignment?.runId) return;
     busy = true;
+    activeRunId = assignment.runId;
     runAssignment(assignment, token)
       .catch((error) => console.error(error))
       .finally(() => {
         busy = false;
+        activeRunId = null;
       });
   } catch (error) {
     if (error instanceof FatalRunnerError) throw error;
@@ -327,7 +366,7 @@ async function claimOnce(): Promise<void> {
 }
 
 async function heartbeatOnce(): Promise<void> {
-  if (busy) await leaseOnce();
+  if (busy) await leaseOnce(activeRunId);
   else await claimOnce();
 }
 

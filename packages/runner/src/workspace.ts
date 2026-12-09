@@ -20,12 +20,15 @@ export const STALE_WORKSPACE_MS = 60 * 60 * 1000;
 export type Workspace = {
   path: string;
   branch: string;
+  /** The commit the worktree started from; changes on top of it are the agent's work. */
+  baseSha: string;
 };
 
-type Owner = { pid: number; runId: string | null; startedAt: string; worktree: string };
+type Owner = { pid: number; runId: string | null; startedAt: string };
 
 async function writeOwner(parent: string, runId: string | null): Promise<void> {
-  const owner: Owner = {
+  // The worktree name is written for a person reading the file; the sweep never reads it.
+  const owner: Owner & { worktree: string } = {
     pid: process.pid,
     runId,
     startedAt: new Date().toISOString(),
@@ -61,7 +64,9 @@ export async function createRunWorkspace(
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
-  return { path: worktreePath, branch };
+  // The commit the worktree started from: everything on top of it is the agent's work.
+  const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: worktreePath });
+  return { path: worktreePath, branch, baseSha: stdout.trim() };
 }
 
 /**
@@ -130,8 +135,12 @@ function pidAlive(pid: number): boolean {
 
 async function readOwner(parent: string): Promise<Owner | null> {
   try {
-    const parsed = JSON.parse(await readFile(join(parent, OWNER_FILE), "utf8")) as Partial<Owner>;
-    return typeof parsed.pid === "number" ? ({ worktree: WORKTREE_DIR, ...parsed } as Owner) : null;
+    const parsed = JSON.parse(await readFile(join(parent, OWNER_FILE), "utf8")) as Partial<Owner> &
+      Record<string, unknown>;
+    // Only the runner's own fields are read back; a path in the file is ignored.
+    return typeof parsed.pid === "number"
+      ? { pid: parsed.pid, runId: parsed.runId ?? null, startedAt: parsed.startedAt ?? "" }
+      : null;
   } catch {
     return null;
   }
@@ -162,17 +171,29 @@ export async function sweepStaleWorkspaces(
     const parent = join(tmpdir(), name);
     const owner = await readOwner(parent);
     if (!owner) continue;
+    // Only the fixed worktree inside a directory the runner created is a candidate.
+    // Nothing read from the owner file names a path.
+    const path = join(parent, WORKTREE_DIR);
     if (await exists(join(parent, KEEP_FILE))) continue;
     const info = await stat(parent).catch(() => null);
     if (!info || now - info.mtimeMs < maxAgeMs) continue;
     if (pidAlive(owner.pid)) continue;
-    const path = join(parent, owner.worktree);
     await execFileAsync("chmod", ["-R", "u+w", path]).catch(() => undefined);
     await execFileAsync("git", ["worktree", "remove", "--force", path], {
       cwd: repoRoot,
     }).catch(() => undefined);
+    // Git refused a worktree it still lists: the directory stays for a person to look at.
+    if ((await exists(path)) && (await worktreeRegistered(repoRoot, path))) continue;
+    await rm(path, { recursive: true, force: true }).catch(() => undefined);
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     removed.push(path);
   }
   return removed;
+}
+
+async function worktreeRegistered(repoRoot: string, path: string): Promise<boolean> {
+  const { stdout } = await execFileAsync("git", ["worktree", "list", "--porcelain"], {
+    cwd: repoRoot,
+  }).catch(() => ({ stdout: "" }));
+  return stdout.split("\n").some((line) => line.replace(/^worktree /, "") === path);
 }

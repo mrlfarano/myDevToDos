@@ -8,7 +8,9 @@ export async function overlayPreparedConfig(
 ): Promise<void> {
   const claudeSrc = join(preparedRoot, ".claude");
   const claudeDst = join(workspacePath, ".claude");
-  await rm(claudeDst, { recursive: true, force: true }).catch(() => undefined);
+  // A tracked `.claude` that cannot be replaced is an error: the agent must not run
+  // with repository-controlled settings the operator did not prepare.
+  await rm(claudeDst, { recursive: true, force: true });
   await mkdir(claudeDst, { recursive: true });
   await cp(claudeSrc, claudeDst, { recursive: true, force: true });
   await cp(join(preparedRoot, ".mcp.json"), join(workspacePath, ".mcp.json"), { force: true });
