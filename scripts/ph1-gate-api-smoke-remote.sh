@@ -64,11 +64,16 @@ if [ "$LIVE_CI" = "1" ]; then
     exit 2
   }
   pull_request="$(gh "${gh_repo[@]}" pr view "$PR_NUMBER" \
-    --json number,url,headRefOid,headRefName,baseRefName,isDraft,state)"
+    --json number,url,headRefOid,headRefName,baseRefName,isDraft,state,isCrossRepository,headRepositoryOwner,headRepository)"
   # Whatever number was given, the smoke runs against the fixture only: an open draft
   # pull request from smoke/ph1-gate in the served repository, which is never merged.
+  # The base repository of the pull request is not enough: a fork can carry a branch
+  # of the same name, so the head must be in the served repository too.
   [[ "$(echo "$pull_request" | jq -r .state)" == "OPEN" && \
      "$(echo "$pull_request" | jq -r .isDraft)" == "true" && \
+     "$(echo "$pull_request" | jq -r .isCrossRepository)" == "false" && \
+     "$(echo "$pull_request" | jq -r .headRepositoryOwner.login)" == "${GITHUB_OWNER}" && \
+     "$(echo "$pull_request" | jq -r .headRepository.name)" == "${GITHUB_REPO}" && \
      "$(echo "$pull_request" | jq -r .headRefName)" == "smoke/ph1-gate" && \
      "$(echo "$pull_request" | jq -r .url)" == "https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/pull/${PR_NUMBER}" ]] || {
     echo "Pull request #$PR_NUMBER is not the smoke fixture (an open draft from smoke/ph1-gate in ${GITHUB_OWNER}/${GITHUB_REPO})." >&2

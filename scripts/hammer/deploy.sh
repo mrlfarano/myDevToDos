@@ -49,12 +49,22 @@ if [ -d "$DEST" ] && [ ! -d "$DEST/.git" ]; then
     done
     [ "$gone" = 1 ] || { echo "warning: $label is still loaded after bootout" >&2; return 1; }
   }
+  start_service() {
+    # The service of the previous deployment, from its plist: loaded again when the
+    # bootout above took it down, started afresh when it is still loaded.
+    local label="$1" uid
+    uid="$(id -u)"
+    launchctl print "gui/$uid/$label" >/dev/null 2>&1 || \
+      launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/$label.plist" 2>/dev/null || true
+    launchctl kickstart -k "gui/$uid/$label" 2>/dev/null || true
+  }
   quiet=1
   stop_service com.mydevtodos.control-plane || quiet=0
   stop_service com.mydevtodos.runner || quiet=0
   if [ "$quiet" = 0 ]; then
     # A service that may still write data/: nothing is copied and nothing moves.
-    launchctl kickstart -k "gui/$(id -u)/com.mydevtodos.control-plane" 2>/dev/null || true
+    start_service com.mydevtodos.control-plane
+    start_service com.mydevtodos.runner
     rm -rf "$STAGE"
     echo "Deploy stopped: a service is still loaded, so data/ is not copied while it may write. Unload it (launchctl bootout gui/$(id -u)/com.mydevtodos.<service>) and run the deploy again." >&2
     exit 1

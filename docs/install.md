@@ -35,7 +35,7 @@ MDT_RUNNER_SETUP_TOKEN=dev-setup-token \
 MDT_IMPLEMENTER_SETUP_TOKEN=dev-implementer-setup-token npm run dev   # your own values outside a throwaway checkout
 ```
 
-Without `MDT_RUNNER_SETUP_TOKEN` the control plane answers 503 on operator routes. Without `MDT_IMPLEMENTER_SETUP_TOKEN` the runner falls back to `MDT_RUNNER_SETUP_TOKEN` for registration (the rule for a checkout that predates the split; Compose and the Hammer deploy scripts do not use it).
+Without `MDT_RUNNER_SETUP_TOKEN` the control plane answers 503 on operator routes. `npm run dev` starts the runner through `scripts/dev-runner.mjs`, which removes `MDT_RUNNER_SETUP_TOKEN` from the runner's environment and stops with a message when `MDT_IMPLEMENTER_SETUP_TOKEN` is unset: the runner of the documented launcher never holds the operator secret. (A runner started by hand falls back to `MDT_RUNNER_SETUP_TOKEN` for registration when `MDT_IMPLEMENTER_SETUP_TOKEN` is unset: the rule for a checkout that predates the split; Compose, the Hammer scripts and this launcher do not use it.)
 
 In another terminal:
 
@@ -56,7 +56,7 @@ curl -sS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
 curl -sS http://127.0.0.1:8080/api/v1/runs | jq .   # read-only routes stay public
 ```
 
-With `MDT_IMPLEMENTER_SETUP_TOKEN` (or, as the fallback, `MDT_RUNNER_SETUP_TOKEN`) matching on control plane and runner, the local runner claims queued runs. CI is part of the gate: without `MDT_REQUIRED_CI_CHECKS` a candidate never passes it, so a local run with synthetic CI (`POST /api/v1/gates/ci`) needs the names, for example `MDT_REQUIRED_CI_CHECKS=ci`. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter in a git worktree with prepared configuration and a filtered environment, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR with an installation token issued for that run. `MDT_PUBLISH_MODE=gh` on the runner publishes with the signed-in `gh` instead: the operator's explicit choice, never the fallback of a refused token.
+With `MDT_IMPLEMENTER_SETUP_TOKEN` matching on control plane and runner, the local runner claims queued runs. CI is part of the gate: without `MDT_REQUIRED_CI_CHECKS` a candidate never passes it, so a local run with synthetic CI (`POST /api/v1/gates/ci`) needs the names, for example `MDT_REQUIRED_CI_CHECKS=ci`. Set `MDT_RUNNER_STUB=1` to complete runs without calling Claude Code. Otherwise the runner uses the Claude adapter in a git worktree with prepared configuration and a filtered environment, and (when `GITHUB_OWNER` / `GITHUB_REPO` are set) opens a draft PR with an installation token issued for that run. `MDT_PUBLISH_MODE=gh` on the runner publishes with the signed-in `gh` instead: the operator's explicit choice, never the fallback of a refused token.
 
 Register a **reviewer** runner with `MDT_RUNNER_ROLE=reviewer` and `MDT_REVIEWER_SETUP_TOKEN` on both sides (T1.16). Reviewers never receive the implementer's setup token: a reviewer verdict can open the Verify gate, so it must come from a separately registered runner. A reviewer run checks the candidate commit out read-only, receives only the issue criteria and the diff, and ends with one line `VERDICT: PASS` or `VERDICT: FAIL`; a reply without that line leaves the gate closed. Configure the GitHub App per [`docs/github-app.md`](github-app.md) for per-run installation tokens and `mydevtodos/gates` checks. Helper: `./scripts/setup-github-app.sh`.
 
@@ -105,13 +105,15 @@ GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL
 | `MDT_DEV_OPEN_REGISTRATION` | control plane | unset; `1` allows implementer registration without a token (development only) |
 | `MDT_RUNNER_LEASE_MS` | control plane | `90000`; a run whose runner misses it is marked failed |
 | `MDT_CI_SYNC_INTERVAL_MS` | control plane | `60000`; how often (ms) CI is re-read from GitHub for items in Verify or Review; `0` turns it off. Each pass also reads the pull request head from GitHub: a new head sends the item back to Verify and queues a new reviewer run |
-| `MDT_REQUIRED_CI_CHECKS` | control plane | exact names of the checks that must all succeed, comma-separated (`.env.example` names this repository's three). Unset: CI is never a success, so nothing leaves Verify. A missing name is pending; a skipped, neutral or failed one is a failure; success needs every GitHub Actions suite completed and successful; a cached success counts for `MDT_CI_MAX_AGE_MS` (15 minutes) only |
+| `MDT_REQUIRED_CI_CHECKS` | control plane | exact names of the checks that must all succeed, comma-separated (`.env.example` names this repository's three). Unset: CI is never a success, so nothing leaves Verify. A missing name is pending; a skipped, neutral or failed one is a failure; success needs every GitHub Actions suite completed and successful; a cached success counts for `MDT_CI_MAX_AGE_MS` (15 minutes) only, and only under the list that is required now: after a restart with another list (or none), earlier successes wait for the next read |
 | `MDT_CI_MAX_AGE_MS` | control plane | `900000`; a cached CI success older than this does not count until GitHub confirms the head again |
 | `MDT_LEASE_SWEEP_INTERVAL_MS` | control plane | `30000`; how often (ms) runs whose runner stopped sending the lease heartbeat are marked failed (`runner_lost`); `0` turns it off |
 | `MDT_BOARD_TOKEN` | control plane | unset; when set, the read routes (`/api/v1/work-items`, `/api/v1/runs`, `/api/v1/runs/:id/events`, the gate view) need `authorization: Bearer <token>`. The web UI sends no token yet |
-| `MDT_RUNNER_OUTBOX` | runner | temp directory; run results that could not be delivered wait here and are sent before the next claim |
+| `MDT_RUNNER_OUTBOX` | runner | temp directory; run results that could not be delivered wait here, one directory per runner name and control plane address, and are sent before the next claim. Results the control plane refused, or reported as already finished, stay under `refused/` for a person |
 | `MDT_PR_BASE` | runner | `main`; base branch of the draft pull request |
 | `MDT_MAX_BUDGET_USD` | runner, adapters | `2` per agent process |
 | `MDT_IMPLEMENTER_MAX_TURNS` / `MDT_REVIEWER_MAX_TURNS` | runner | `8` / `16` |
 | `MDT_RUNNER_HEALTH_URL` | CLI | `http://127.0.0.1:8081/health` |
 | `MDT_PUBLIC_URL` | GitHub App manifest | `https://hammer-1.tailf3701e.ts.net` (Hammer Funnel) |
+
+Upgrading from a checkout before Dec 9, 2026: the outbox directory of a runner changed from `<outbox>/<name>` to `<outbox>/<name>-<hash>`, the hash of the runner name and the control plane address. Results still waiting in the old directory are not picked up by the new runner: move each file into the new directory (the runner prints its path when it starts) and it is sent before the next claim, or read it by hand (each file holds `runId` and the `body` of the result).

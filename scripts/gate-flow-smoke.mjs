@@ -68,6 +68,8 @@ storage.db
      VALUES (?, 1, 'https://example/pr/1', 'deadbeef', 'mdt/smoke', datetime('now'))`,
   )
   .run(id);
+// CI success is judged under the required checks in force when it is recorded.
+process.env.MDT_REQUIRED_CI_CHECKS = "ci";
 recordCiStatus(storage, id, "deadbeef", "success");
 // A verdict counts only when it came from a reviewer run that succeeded on that
 // head, with the criteria the card authorizes at that moment.
