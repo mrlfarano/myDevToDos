@@ -116,4 +116,6 @@ GitHub App setup: `MDT_PUBLIC_URL=https://hammer-1.tailf3701e.ts.net MDT_CONTROL
 | `MDT_RUNNER_HEALTH_URL` | CLI | `http://127.0.0.1:8081/health` |
 | `MDT_PUBLIC_URL` | GitHub App manifest | `https://hammer-1.tailf3701e.ts.net` (Hammer Funnel) |
 
+Commits only a run worktree's history remembered (made and reset by the agent, made on a detached checkout) are kept as recovery refs before a worktree is removed: `git for-each-ref refs/mdt-recovery/` in the repository lists them, each `refs/mdt-recovery/<run id>/<n>` holds one commit, and the run's event `recovery.refs` names them. They are the agent's work as much as a kept worktree; delete them when nobody needs them.
+
 Upgrading from a checkout before Dec 9, 2026: the outbox directory of a runner changed from `<outbox>/<name>` to `<outbox>/<name>-<hash>`, the hash of the runner name and the control plane address. Results still waiting in the old directory are not picked up by the new runner: move each file into the new directory (the runner prints its path when it starts) and it is sent before the next claim, or read it by hand (each file holds `runId` and the `body` of the result).

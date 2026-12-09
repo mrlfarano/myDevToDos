@@ -19,7 +19,10 @@ import {
   commitsOutsideTheTree,
   filesOutsideTheTree,
   hasUnpublishedChanges,
+  leftovers,
   overlayFilesInDiff,
+  preserveHistory,
+  RECOVERY_REF_PREFIX,
   unpublishedReason,
 } from "./agent-commit.js";
 import { buildAgentEnv } from "./execute-run.js";
@@ -30,6 +33,7 @@ import {
   createRunWorkspace,
   keepWorkspace,
   removeDetachedWorktree,
+  removeWorkspace,
   sweepStaleWorkspaces,
 } from "./workspace.js";
 
@@ -411,7 +415,7 @@ describe("stale workspace sweep", () => {
     );
     expect(first).toEqual([configured.path]);
     expect(held).toHaveLength(5);
-    expect(held.join("\n")).toContain("it has uncommitted changes");
+    expect(held.join("\n")).toContain("it has 1 file(s)");
     expect(held.join("\n")).toContain("it has commits beyond its starting point");
     for (const path of [dirty.path, committed.path, reverted.path, notes.path, elsewhere.path]) {
       expect((await stat(path)).isDirectory()).toBe(true);
@@ -603,9 +607,7 @@ describe("candidate commit", () => {
     // A file under a directory the runner does not install is the agent's work.
     await mkdir(join(workspace.path, ".agents"), { recursive: true });
     await writeFile(join(workspace.path, ".agents", "notes.md"), "what I found\n");
-    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe(
-      "it has uncommitted changes",
-    );
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe("it has 1 file(s)");
     await rm(join(workspace.path, ".agents"), { recursive: true });
     // What the runner installs is not.
     await mkdir(join(workspace.path, ".claude"), { recursive: true });
@@ -657,7 +659,7 @@ describe("candidate commit", () => {
         workspace.path,
         (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: workspace.path })).stdout.trim(),
       ),
-    ).toBe("it has uncommitted changes");
+    ).toBe("it has 2 file(s)");
     expect(await hasUnpublishedChanges(workspace.path, base, workspace.branch)).toBe(true);
   });
 
@@ -675,14 +677,12 @@ describe("candidate commit", () => {
       ).stdout.trim(),
     ).toBe("");
     expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe(
-      "it has files git was told not to look at",
+      "it has 1 file(s) git was told not to look at",
     );
     await execFileAsync("git", ["update-index", "--no-assume-unchanged", "a.txt"], {
       cwd: workspace.path,
     });
-    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe(
-      "it has uncommitted changes",
-    );
+    expect(await unpublishedReason(workspace.path, workspace.baseSha)).toBe("it has 1 file(s)");
   });
 
   it("finds the assigned branch's commits when the checkout moved elsewhere", async () => {
@@ -838,5 +838,96 @@ describe("candidate commit", () => {
     );
     expect(await sweepStaleWorkspaces(repo, 60 * 60 * 1000)).toEqual([]);
     expect((await stat(workspace.path)).isDirectory()).toBe(true);
+  });
+});
+
+describe("recovery refs", () => {
+  afterEach(async () => {
+    for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+  });
+
+  it("gives commits only the worktree's history remembers a ref in the repository", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-70707070", "github:7");
+    const commit = (path: string, message: string) =>
+      execFileAsync(
+        "git",
+        [
+          "-c",
+          "user.name=agent",
+          "-c",
+          "user.email=agent@example.com",
+          "commit",
+          "-q",
+          "-m",
+          message,
+        ],
+        { cwd: path },
+      );
+    // A draft made, then reverted: the tree equals the starting commit, the commit is
+    // in no branch, and the worktree's reflog is the last record of it.
+    await writeFile(join(workspace.path, "draft.ts"), "export const draft = true;\n");
+    await execFileAsync("git", ["add", "draft.ts"], { cwd: workspace.path });
+    await commit(workspace.path, "draft");
+    const { stdout: draft } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+      cwd: workspace.path,
+    });
+    await rm(join(workspace.path, "draft.ts"));
+    await execFileAsync("git", ["add", "-A"], { cwd: workspace.path });
+    await commit(workspace.path, "revert");
+    await execFileAsync("git", ["reset", "-q", "--hard", workspace.baseSha], {
+      cwd: workspace.path,
+    });
+    expect(await unpublishedReason(workspace.path, workspace.baseSha, workspace.branch)).toBeNull();
+    const refs = await preserveHistory(repo, workspace.path, "run-70707070", workspace.baseSha);
+    // Both are history only: the draft and the commit that undid it.
+    expect(refs).toEqual([
+      `${RECOVERY_REF_PREFIX}run-70707070/1`,
+      `${RECOVERY_REF_PREFIX}run-70707070/2`,
+    ]);
+    await removeWorkspace(workspace.path, repo, workspace.branch);
+    expect(existsSync(workspace.path)).toBe(false);
+    const resolved: string[] = [];
+    for (const ref of refs) {
+      const { stdout } = await execFileAsync("git", ["rev-parse", ref], { cwd: repo });
+      resolved.push(stdout.trim());
+    }
+    expect(resolved).toContain(draft.trim());
+    expect(resolved).toHaveLength(2);
+    // Nothing beyond the tip: no ref.
+    const clean = await createRunWorkspace(repo, "run-71717171", "github:8");
+    expect(await preserveHistory(repo, clean.path, "run-71717171", clean.baseSha)).toEqual([]);
+  });
+
+  it("counts build output as regenerable only when a .gitignore of the repository ignores it", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-72727272", "github:9");
+    await mkdir(join(workspace.path, "dist"), { recursive: true });
+    await writeFile(join(workspace.path, "dist", "decision.md"), "why\n");
+    // The runner's user ignores build output everywhere: git says `!!`, and the file
+    // is the agent's work all the same.
+    const excludes = join(dirname(workspace.path), "user-ignore");
+    await writeFile(excludes, "dist/\n");
+    const saved = {
+      count: process.env.GIT_CONFIG_COUNT,
+      key: process.env.GIT_CONFIG_KEY_0,
+      value: process.env.GIT_CONFIG_VALUE_0,
+    };
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.excludesFile";
+    process.env.GIT_CONFIG_VALUE_0 = excludes;
+    try {
+      expect(await filesOutsideTheTree(workspace.path)).toEqual(["dist/decision.md"]);
+      expect(await leftovers(workspace.path, workspace.baseSha, workspace.branch)).toBe(
+        "it has 1 file(s)",
+      );
+      // The repository's own rule makes the same file regenerable.
+      await writeFile(join(workspace.path, ".gitignore"), "dist/\n");
+      expect(await filesOutsideTheTree(workspace.path)).toEqual([".gitignore"]);
+    } finally {
+      process.env.GIT_CONFIG_COUNT = saved.count;
+      process.env.GIT_CONFIG_KEY_0 = saved.key;
+      process.env.GIT_CONFIG_VALUE_0 = saved.value;
+    }
   });
 });

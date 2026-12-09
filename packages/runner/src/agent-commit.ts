@@ -68,14 +68,99 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
     if (!path) continue;
     // A rename or copy record carries the previous path in the record that follows.
     if (status.includes("R") || status.includes("C")) i += 1;
-    // Build output is regenerable when the repository's rules ignore it; a file under
-    // `dist/` that git tracks or reports as new is work like any other.
-    if (status === "!!" && REGENERABLE_IGNORED.some((prefix) => path.startsWith(prefix))) {
+    // Build output is regenerable when a `.gitignore` of the repository ignores it; a
+    // file under `dist/` that git tracks or reports as new is work like any other, and
+    // so is one that only the user's or the system's ignore file hides.
+    if (
+      status === "!!" &&
+      REGENERABLE_IGNORED.some((prefix) => path.startsWith(prefix)) &&
+      (await ignoredByRepositoryRule(worktreePath, path))
+    ) {
       continue;
     }
     files.push(path);
   }
   return files;
+}
+
+/**
+ * Whether a `.gitignore` committed in the repository is what ignores a path (the
+ * source `git check-ignore -v` names is a relative `.gitignore`), rather than the
+ * user's or the system's exclude file (an absolute path). Anything else: no.
+ */
+async function ignoredByRepositoryRule(worktreePath: string, path: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync("git", ["check-ignore", "-v", "--", path], {
+      cwd: worktreePath,
+    });
+    const source = stdout.split("\t")[0].split(":")[0];
+    return /(^|\/)\.gitignore$/.test(source);
+  } catch {
+    return false;
+  }
+}
+
+/** Prefix of the refs that keep commits only a worktree's history remembered. */
+export const RECOVERY_REF_PREFIX = "refs/mdt-recovery/";
+
+/**
+ * The commits the worktree's HEAD ever pointed at that the given tip does not contain:
+ * a commit made and reverted, a detached commit, a branch tip seen from the checkout.
+ * The worktree's own reflog is the only record of such history, and it goes with the
+ * worktree. No reflog at all (logging disabled) proves nothing: the answer is "cannot
+ * tell", and the caller keeps the worktree.
+ */
+async function historyBeyond(
+  worktreePath: string,
+  tipSha: string,
+): Promise<{ commits: string[]; uncertain: boolean }> {
+  let log: string;
+  try {
+    ({ stdout: log } = await execFileAsync("git", ["reflog", "show", "--format=%H", "HEAD"], {
+      cwd: worktreePath,
+    }));
+  } catch {
+    return { commits: [], uncertain: true };
+  }
+  const commits = [...new Set(log.split("\n").filter(Boolean))];
+  if (commits.length === 0) return { commits: [], uncertain: true };
+  const beyond: string[] = [];
+  for (const commit of commits) {
+    if (commit === tipSha) continue;
+    const contained = await execFileAsync(
+      "git",
+      [...NO_HOOKS, "merge-base", "--is-ancestor", commit, tipSha],
+      { cwd: worktreePath },
+    )
+      .then(() => true)
+      .catch(() => false);
+    if (!contained) beyond.push(commit);
+  }
+  return { commits: beyond, uncertain: false };
+}
+
+/**
+ * Gives every commit only the worktree's history remembers a ref in the repository,
+ * `refs/mdt-recovery/<run id>/<n>`, so that removing the worktree loses nothing: the
+ * commits stay reachable by name until a person deletes the refs. Must run while the
+ * worktree still exists. Returns the refs; throws when the history cannot be read.
+ */
+export async function preserveHistory(
+  repoRoot: string,
+  worktreePath: string,
+  runId: string,
+  tipSha: string,
+): Promise<string[]> {
+  const history = await historyBeyond(worktreePath, tipSha);
+  if (history.uncertain) throw new Error(`the history of ${worktreePath} cannot be read`);
+  const safe = runId.replace(/[^A-Za-z0-9._-]+/g, "-");
+  const refs: string[] = [];
+  for (const [index, commit] of history.commits.entries()) {
+    const ref = `${RECOVERY_REF_PREFIX}${safe}/${index + 1}`;
+    await execFileAsync("git", ["update-ref", ref, commit], { cwd: repoRoot });
+    refs.push(ref);
+  }
+  return refs;
 }
 
 /**
@@ -141,10 +226,39 @@ export async function unpublishedReason(
   if (branch && (await ahead(`${baseSha}..refs/heads/${branch}`)) > 0) {
     return "it has commits beyond its starting point";
   }
-  if ((await hiddenEntries(worktreePath).catch(() => 0)) > 0) {
-    return "it has files git was told not to look at";
-  }
-  return (await filesOutsideTheTree(worktreePath)).length > 0 ? "it has uncommitted changes" : null;
+  return leftovers(worktreePath, baseSha, branch);
+}
+
+/**
+ * What the given tip (the starting commit, or the published one) left behind, or null
+ * when the worktree holds nothing besides it: files outside the tree (changed,
+ * untracked, or hidden from git by an index flag), commits on the assigned branch
+ * beyond it, commits on no branch. Judged after publication too: a candidate that was
+ * published says nothing about files git never showed.
+ */
+export async function leftovers(
+  worktreePath: string,
+  tipSha: string,
+  branch?: string | null,
+): Promise<string | null> {
+  const files = await filesOutsideTheTree(worktreePath);
+  const hidden = await hiddenEntries(worktreePath).catch(() => 0);
+  const beyond = async (range: string): Promise<number> =>
+    Number(
+      (
+        await execFileAsync("git", [...NO_HOOKS, "rev-list", "--count", range], {
+          cwd: worktreePath,
+        }).catch(() => ({ stdout: "0" }))
+      ).stdout.trim(),
+    ) || 0;
+  const onBranch = branch ? await beyond(`${tipSha}..refs/heads/${branch}`) : 0;
+  const loose = branch ? await commitsOutsideTheTree(worktreePath, branch).catch(() => 0) : 0;
+  const parts: string[] = [];
+  if (files.length > 0) parts.push(`${files.length} file(s)`);
+  if (hidden > 0) parts.push(`${hidden} file(s) git was told not to look at`);
+  if (onBranch > 0) parts.push(`${onBranch} commit(s) on the assigned branch beyond it`);
+  if (loose > 0) parts.push(`${loose} commit(s) on no branch`);
+  return parts.length > 0 ? `it has ${parts.join(", ")}` : null;
 }
 
 /** Whether the worktree holds work on top of the commit it started from. */

@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { unpublishedReason } from "./agent-commit.js";
+import { preserveHistory, unpublishedReason } from "./agent-commit.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -107,7 +107,7 @@ export async function createDetachedWorktree(
     await execFileAsync("git", ["worktree", "add", "--detach", worktreePath, sha], {
       cwd: repoRoot,
     });
-    await writeOwner(parent, runId, repoRoot);
+    await writeOwner(parent, runId, repoRoot, sha, undefined);
   } catch (error) {
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
@@ -187,16 +187,22 @@ async function exists(path: string): Promise<boolean> {
  * is the one in the owner file, or, for owner files written before it was recorded,
  * the commit the repository itself is at.
  */
-async function unpublishedWork(
-  worktreePath: string,
+/** The commit a worktree started from, or null when the repository cannot say. */
+async function startingCommit(
   repoRoot: string,
   baseSha: string | undefined,
+): Promise<string | null> {
+  if (baseSha) return baseSha;
+  return execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoRoot })
+    .then((result) => result.stdout.trim())
+    .catch(() => null);
+}
+
+async function unpublishedWork(
+  worktreePath: string,
+  base: string,
   branch?: string,
 ): Promise<string | null> {
-  const git = async (cwd: string, args: string[]) =>
-    (await execFileAsync("git", args, { cwd })).stdout.trim();
-  const base = baseSha ?? (await git(repoRoot, ["rev-parse", "HEAD"]).catch(() => null)) ?? null;
-  if (!base) return "its starting commit is unknown";
   // The same judgement as after a session: commits beyond the starting point count
   // whoever made them, and every file outside the runner's own configuration is work.
   return unpublishedReason(worktreePath, base, branch).catch(() => "its state cannot be read");
@@ -235,9 +241,22 @@ export async function sweepStaleWorkspaces(
     if (pidAlive(owner.pid)) continue;
     // Ownership is not consent to discard what is inside. A worktree with uncommitted
     // changes, or with commits nobody published, holds work: it stays for a person.
-    const reason = await unpublishedWork(path, repoRoot, owner.baseSha, owner.branch);
+    const base = await startingCommit(repoRoot, owner.baseSha);
+    if (!base) {
+      onKeep?.(path, "its starting commit is unknown");
+      continue;
+    }
+    const reason = await unpublishedWork(path, base, owner.branch);
     if (reason) {
       onKeep?.(path, reason);
+      continue;
+    }
+    // Commits only its history remembers get a ref in the repository first; when the
+    // history cannot be read, the worktree stays.
+    try {
+      await preserveHistory(repoRoot, path, owner.runId ?? `sweep-${now}`, base);
+    } catch (error) {
+      onKeep?.(path, error instanceof Error ? error.message : String(error));
       continue;
     }
     await execFileAsync("chmod", ["-R", "u+w", path]).catch(() => undefined);

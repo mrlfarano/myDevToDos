@@ -2,10 +2,11 @@ import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
 import {
   commitAgentChanges,
-  commitsOutsideTheTree,
   filesOutsideTheTree,
   hasUnpublishedChanges,
+  leftovers,
   overlayFilesInDiff,
+  preserveHistory,
 } from "./agent-commit.js";
 import { pushBranchAndOpenDraftPr } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
@@ -177,6 +178,7 @@ export async function executeRun(
   let workspace: Awaited<ReturnType<typeof createRunWorkspace>> | null = null;
   let kept = false;
   let published = false;
+  let publishedSha: string | null = null;
   // Nothing the agent wrote is deleted unpublished. A worktree that holds changes on
   // top of the commit it started from is kept, whatever ended the run, until a person
   // removes its keep file.
@@ -205,6 +207,8 @@ export async function executeRun(
     }
     return kept;
   };
+  const filesOf = async (path: string): Promise<string[]> =>
+    filesOutsideTheTree(path).catch(() => ["?"]);
   // The run ended without deciding what to do with the work (an exception left the
   // path above): the worktree stays when it holds unpublished work, and also when
   // that cannot be established.
@@ -278,6 +282,13 @@ export async function executeRun(
       branch: workspace.branch,
       events,
     };
+    if (result.error) {
+      // The process did not run at all (no such executable): the reason goes on record.
+      events.push({
+        eventType: "error",
+        payload: { message: result.error, reason: "agent_process_not_started" },
+      });
+    }
     if (result.status !== "succeeded") {
       await keepUnpublished("agent_session_failed", "The agent session did not succeed.");
       return {
@@ -373,25 +384,28 @@ export async function executeRun(
       });
       headSha = pr.headSha;
       published = true;
+      publishedSha = pr.headSha;
       // A published candidate is what was committed; files the agent left outside
       // the commit (notes, drafts, anything excluded from the candidate) are not
       // published with it. They stay where they are, in a kept worktree.
-      const left = await filesOutsideTheTree(workspace.path).catch(() => ["?"]);
-      // Commits the agent made away from the assigned branch (a detached checkout) are
-      // on no branch once the worktree goes: they are unpublished work as well.
-      const loose = await commitsOutsideTheTree(workspace.path, workspace.branch).catch(() => 0);
-      if (loose > 0 && left.length === 0) left.push(`${loose} commit(s) on no branch`);
-      if (left.length > 0) {
+      // What the published commit does not hold stays: files outside the tree (also
+      // ones git was told not to look at), commits on the assigned branch beyond it,
+      // commits in the worktree's history on no branch. A publication says nothing
+      // about those, and the worktree is their only record.
+      const left = await leftovers(workspace.path, headSha, workspace.branch).catch(
+        () => "its state cannot be read",
+      );
+      if (left) {
         await keepWorkspace(
           workspace.path,
-          `files_not_published: ${left.length} file(s) of the agent are not part of the candidate`,
+          `not_published: ${left}; the candidate is ${headSha}`,
         ).catch(() => undefined);
         kept = true;
         events.push({
           eventType: "candidate.files_left",
           payload: {
-            message: `the candidate is published; ${left.length} file(s) of the agent are not part of it and remain in ${workspace.path} (branch ${workspace.branch}): ${left.slice(0, 20).join(", ")}${left.length > 20 ? ", …" : ""}`,
-            files: left.slice(0, 200),
+            message: `the candidate is published; the worktree remains, because ${left} (in ${workspace.path}, branch ${workspace.branch}, candidate ${headSha})`,
+            files: await filesOf(workspace.path),
             workspacePath: workspace.path,
           },
         });
@@ -434,7 +448,38 @@ export async function executeRun(
   } finally {
     await preserveOnUncertainty();
     if (workspace && !kept) {
-      await removeWorkspace(workspace.path, repoRoot, workspace.branch);
+      // Commits only this worktree's history remembers (made and reset, made on a
+      // detached checkout) get a recovery ref in the repository before the worktree,
+      // and with it their last reference, goes. When that cannot be established the
+      // worktree stays.
+      const tip = publishedSha ?? workspace.baseSha;
+      let refs: string[] | null = null;
+      try {
+        refs = await preserveHistory(repoRoot, workspace.path, assignment.runId, tip);
+      } catch (error) {
+        events.push({
+          eventType: "error",
+          payload: {
+            message: `the worktree ${workspace.path} is kept: ${describe(error)}`,
+            reason: "history_unknown",
+          },
+        });
+        await keepWorkspace(workspace.path, `history_unknown: ${describe(error)}`).catch(
+          () => undefined,
+        );
+      }
+      if (refs) {
+        if (refs.length > 0) {
+          events.push({
+            eventType: "recovery.refs",
+            payload: {
+              message: `commits only the worktree's history remembered are kept under ${refs.join(", ")} in ${repoRoot}`,
+              refs,
+            },
+          });
+        }
+        await removeWorkspace(workspace.path, repoRoot, workspace.branch);
+      }
     }
   }
 }

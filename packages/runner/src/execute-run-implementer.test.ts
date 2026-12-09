@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,6 +16,9 @@ const session = vi.hoisted(() => ({
   throws: false,
   writesIgnored: false,
   writesNotes: false,
+  hidesEdit: false,
+  branchBeyond: false,
+  detachesAndCommits: false,
 }));
 // Publication itself is replaced: the runner's commit is pushed by a stand-in that
 // reports the pull request, so no network is involved.
@@ -42,10 +45,10 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
       if (session.writes) {
         await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
       }
+      const git = promisify(execFile);
+      const agent = ["-c", "user.name=agent", "-c", "user.email=agent@example.com"];
       if (session.commitsOverlay) {
         await writeFile(join(options.cwd, ".claude", "settings.json"), "{}");
-        const git = promisify(execFile);
-        const agent = ["-c", "user.name=agent", "-c", "user.email=agent@example.com"];
         await git("git", [...agent, "add", "-A"], { cwd: options.cwd });
         await git("git", [...agent, "commit", "-q", "-m", "agent"], { cwd: options.cwd });
       }
@@ -57,6 +60,34 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
       if (session.writesNotes) {
         await mkdir(join(options.cwd, ".agents"), { recursive: true });
         await writeFile(join(options.cwd, ".agents", "review-notes.md"), "notes\n");
+      }
+      if (session.hidesEdit) {
+        // A tracked file edited behind git's back: `git status` stays clean.
+        await appendFile(join(options.cwd, "a.txt"), "a draft nobody sees\n");
+        await git("git", ["update-index", "--assume-unchanged", "a.txt"], { cwd: options.cwd });
+      }
+      if (session.branchBeyond) {
+        // The candidate, then one more commit on the assigned branch; the checkout is
+        // left at the candidate. The publisher pushes the checkout; the branch holds more.
+        await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
+        await git("git", [...agent, "add", "answer.ts"], { cwd: options.cwd });
+        await git("git", [...agent, "commit", "-q", "-m", "candidate"], { cwd: options.cwd });
+        await writeFile(join(options.cwd, "more.ts"), "export const more = 1;\n");
+        await git("git", [...agent, "add", "more.ts"], { cwd: options.cwd });
+        await git("git", [...agent, "commit", "-q", "-m", "more"], { cwd: options.cwd });
+        await git("git", ["checkout", "-q", "--detach", "HEAD~1"], { cwd: options.cwd });
+      }
+      if (session.detachesAndCommits) {
+        // A commit on a detached checkout, then back to the assigned branch: the
+        // commit is on no branch, remembered by the worktree's history alone.
+        const { stdout: branch } = await git("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+          cwd: options.cwd,
+        });
+        await git("git", ["checkout", "-q", "--detach"], { cwd: options.cwd });
+        await writeFile(join(options.cwd, "loose.ts"), "export const loose = true;\n");
+        await git("git", [...agent, "add", "loose.ts"], { cwd: options.cwd });
+        await git("git", [...agent, "commit", "-q", "-m", "loose"], { cwd: options.cwd });
+        await git("git", ["checkout", "-q", branch.trim()], { cwd: options.cwd });
       }
       if (session.throws) throw new Error("claude: command not found");
       return {
@@ -103,6 +134,9 @@ beforeEach(() => {
   session.throws = false;
   session.writesIgnored = false;
   session.writesNotes = false;
+  session.hidesEdit = false;
+  session.branchBeyond = false;
+  session.detachesAndCommits = false;
   published.length = 0;
 });
 
@@ -221,6 +255,124 @@ it("keeps the files that are not part of the published candidate", async () => {
   } finally {
     controlPlane.close();
   }
+});
+
+async function controlPlaneWithToken(): Promise<{ port: number; close: () => void }> {
+  const controlPlane = createServer((request, response) => {
+    if (request.url?.startsWith("/api/v1/github/installation-token")) {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ token: "installation-token" }));
+      return;
+    }
+    response.statusCode = 404;
+    response.end("{}");
+  });
+  await new Promise<void>((resolve) => controlPlane.listen(0, "127.0.0.1", resolve));
+  const { port } = controlPlane.address() as { port: number };
+  return { port, close: () => controlPlane.close() };
+}
+
+it("keeps a tracked file the agent edited behind git's back, after publishing", async () => {
+  // The candidate is published; the edit was never shown by git, so it is in no
+  // commit: the worktree that holds it stays.
+  session.writes = true;
+  session.hidesEdit = true;
+  removed.length = 0;
+  const repo = await makeRepo();
+  process.env.MDT_REPO_ROOT = repo;
+  process.env.GITHUB_OWNER = "org";
+  process.env.GITHUB_REPO = "repo";
+  const controlPlane = await controlPlaneWithToken();
+  process.env.MDT_CONTROL_PLANE_URL = `http://127.0.0.1:${controlPlane.port}`;
+  try {
+    const result = await executeRun(assignment("run-86000000"), "runner-token");
+
+    expect(published).toHaveLength(1);
+    expect(result.status).toBe("succeeded");
+    expect(result.workspacePath).not.toBeNull();
+    expect(await readFile(join(result.workspacePath ?? "", "a.txt"), "utf8")).toContain(
+      "a draft nobody sees",
+    );
+    expect(existsSync(join(dirname(result.workspacePath ?? ""), "keep"))).toBe(true);
+    expect(removed).toEqual([]);
+    const left = result.events.find((event) => event.eventType === "candidate.files_left");
+    expect((left?.payload as { message?: string } | undefined)?.message).toContain(
+      "git was told not to look at",
+    );
+  } finally {
+    controlPlane.close();
+  }
+});
+
+it("keeps the worktree when the assigned branch holds a commit beyond the published candidate", async () => {
+  session.branchBeyond = true;
+  removed.length = 0;
+  const repo = await makeRepo();
+  process.env.MDT_REPO_ROOT = repo;
+  process.env.GITHUB_OWNER = "org";
+  process.env.GITHUB_REPO = "repo";
+  const controlPlane = await controlPlaneWithToken();
+  process.env.MDT_CONTROL_PLANE_URL = `http://127.0.0.1:${controlPlane.port}`;
+  try {
+    const result = await executeRun(assignment("run-87000000"), "runner-token");
+
+    expect(published).toHaveLength(1);
+    expect(result.status).toBe("succeeded");
+    expect(result.workspacePath).not.toBeNull();
+    // The commit is in the branch the worktree still carries.
+    await execFileAsync("git", ["cat-file", "-e", `refs/heads/${result.branch}:more.ts`], {
+      cwd: repo,
+    });
+    expect(existsSync(join(dirname(result.workspacePath ?? ""), "keep"))).toBe(true);
+    expect(removed).toEqual([]);
+    const left = result.events.find((event) => event.eventType === "candidate.files_left");
+    expect((left?.payload as { message?: string } | undefined)?.message).toContain(
+      "1 commit(s) on the assigned branch beyond it",
+    );
+    // The branch still holds the commit.
+    const { stdout } = await execFileAsync(
+      "git",
+      ["rev-list", "--count", `${published[0]?.headSha}..refs/heads/${result.branch}`],
+      {
+        cwd: repo,
+      },
+    );
+    expect(stdout.trim()).toBe("1");
+  } finally {
+    controlPlane.close();
+  }
+});
+
+it("gives a commit the worktree alone remembered a recovery ref, then removes the worktree", async () => {
+  session.detachesAndCommits = true;
+  session.throws = true;
+  removed.length = 0;
+  const repo = await makeRepo();
+  process.env.MDT_REPO_ROOT = repo;
+
+  const result = await executeRun(assignment("run-88000000"), "runner-token");
+
+  expect(result.status).toBe("failed");
+  expect(result.events.find((event) => event.eventType === "error")?.payload).toMatchObject({
+    reason: "agent_session_error",
+  });
+  // Nothing in the tree or on the branch: the commit lives in the history only.
+  expect(result.workspacePath).toBeNull();
+  expect(removed).toHaveLength(1);
+  const refs = (
+    result.events.find((event) => event.eventType === "recovery.refs")?.payload as
+      | { refs?: string[] }
+      | undefined
+  )?.refs as string[];
+  expect(refs).toHaveLength(1);
+  expect(refs?.[0]).toMatch(/^refs\/mdt-recovery\/run-88000000\/1$/);
+  const { stdout } = await execFileAsync("git", ["rev-parse", refs?.[0] ?? ""], { cwd: repo });
+  const { stdout: subject } = await execFileAsync(
+    "git",
+    ["log", "--format=%s", "-1", stdout.trim()],
+    { cwd: repo },
+  );
+  expect(subject.trim()).toBe("loose");
 });
 
 it("removes the worktree when the agent produced nothing on top of its starting commit", async () => {
