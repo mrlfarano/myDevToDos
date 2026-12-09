@@ -75,8 +75,14 @@ function candidateUnavailable(
   if (cached?.status !== "failure") syncFailure(storage, workItemId, headSha, new Error(reason));
 }
 function syncFailure(storage: Storage, workItemId: string, headSha: string, error: unknown): void {
-  // A failed read must neither block the caller (the verdict is already stored)
-  // nor replace the cached CI status. The next sync or run completion retries.
+  // A failed read must never block the caller (the verdict is already stored). It also
+  // never leaves a success that nobody can vouch for: a cached success becomes
+  // "unknown" until a read confirms it again. The next sync retries.
+  storage.db
+    .prepare(
+      `UPDATE gate_ci_cache SET status = 'unknown', updated_at = ? WHERE work_item_id = ? AND head_sha = ? AND status = 'success'`,
+    )
+    .run(new Date().toISOString(), workItemId, headSha);
   appendEvent(storage, workItemId, "ci.sync_failed", {
     headSha,
     message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 500),
@@ -251,12 +257,14 @@ async function readCiForWorkItem(
   let suitesFailed: boolean | undefined;
   try {
     checks = await listCommitCheckRuns({ owner, repo, ref: headSha, token });
-    // The suites say whether GitHub Actions finished creating its jobs. They are only
-    // worth a second read when the runs already seen look complete. A completed suite
-    // that did not succeed means a job failed that the required names do not cover.
-    if (evaluateCiChecks(checks) !== "failure" && checks.every((c) => c.conclusion !== null)) {
+    // The suites say whether GitHub Actions finished creating and running its jobs: a
+    // job that has not started has no check run yet, so the runs alone cannot say that
+    // CI is complete. CI is success only when every Actions suite is completed, whatever
+    // unrelated checks are still pending, and a completed suite without success means a
+    // job failed that the required names do not cover.
+    if (evaluateCiChecks(checks) !== "failure") {
       const suites = await listCommitCheckSuites({ owner, repo, ref: headSha, token });
-      suitesCompleted = githubActionsSuitesCompleted(suites);
+      suitesCompleted = githubActionsSuitesCompleted(suites) ?? false;
       suitesFailed = suitesCompleted && suites.some((suite) => suite.conclusion !== "success");
     }
   } catch (error) {

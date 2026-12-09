@@ -6,15 +6,33 @@ import { gateConclusion } from "./post-finish.js";
 import { claimNextRun, registerRunner } from "./runners.js";
 import { recordReviewerVerdict } from "./verdicts.js";
 
-/** A reviewer run of the item that succeeded; a verdict names the run it came from. */
-function succeededReviewerRun(storage: ReturnType<typeof openStorage>, workItemId: string) {
+/** A reviewer run that succeeded, claimed by `reviewer` with the item's candidate and criteria. */
+function succeededReviewerRun(
+  storage: ReturnType<typeof openStorage>,
+  workItemId: string,
+  reviewer: { id: string },
+) {
   const runId = `run-${workItemId}`;
+  const assigned = storage.db
+    .prepare(
+      `SELECT p.head_sha, w.delegate_body_sha256 FROM work_items w
+       LEFT JOIN pull_requests p ON p.work_item_id = w.id WHERE w.id = ?`,
+    )
+    .get(workItemId) as { head_sha: string | null; delegate_body_sha256: string | null };
   storage.db
     .prepare(
-      `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, created_at, updated_at)
-       VALUES (?, ?, 'verify', ?, 'reviewer', 'succeeded', datetime('now'), datetime('now'))`,
+      `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, runner_id, head_sha,
+         criteria_sha256, created_at, updated_at)
+       VALUES (?, ?, 'verify', ?, 'reviewer', 'succeeded', ?, ?, ?, datetime('now'), datetime('now'))`,
     )
-    .run(runId, workItemId, `${runId}:entry`);
+    .run(
+      runId,
+      workItemId,
+      `${runId}:entry`,
+      reviewer.id,
+      assigned.head_sha,
+      assigned.delegate_body_sha256,
+    );
   return runId;
 }
 
@@ -48,7 +66,7 @@ describe("reviewer verdict from a run result", () => {
       {
         runStatus: "succeeded",
         candidateSha: "sha8bc0000",
-        runId: succeededReviewerRun(storage, id),
+        runId: succeededReviewerRun(storage, id, reviewer),
       },
     );
     expect(outcome).toEqual({ accepted: true, verdict: "pass", commitSha: "sha8bc0000" });
@@ -74,7 +92,7 @@ describe("reviewer verdict from a run result", () => {
       verdict: "pass",
       commitSha: "other100",
     });
-    expect(outcome).toEqual({ accepted: false, reason: "commit_mismatch" });
+    expect(outcome).toEqual({ accepted: false, reason: "candidate_mismatch" });
     expect(getReviewerVerdict(storage, id, "sha9bc0000")).toBeNull();
     const refused = storage.db
       .prepare(
@@ -83,7 +101,7 @@ describe("reviewer verdict from a run result", () => {
       .all(id) as { payload: string }[];
     expect(refused).toHaveLength(1);
     expect(JSON.parse(refused[0]?.payload ?? "{}")).toMatchObject({
-      reason: "commit_mismatch",
+      reason: "candidate_mismatch",
     });
     expect(gateConclusion(storage, id)).toBe("pending");
     storage.db.close();
@@ -112,7 +130,7 @@ describe("reviewer verdict from a run result", () => {
       id,
       { verdict: "fail", commitSha: "sha11bc0000" },
       {
-        runId: succeededReviewerRun(storage, id),
+        runId: succeededReviewerRun(storage, id, reviewer),
       },
     );
     expect(gateConclusion(storage, id)).toBe("failure");
@@ -143,7 +161,7 @@ describe("reviewer verdict from a run result", () => {
         commitSha: "sha13bc0000",
         details: `token ghp_${"a".repeat(36)} ${"x".repeat(5000)}`,
       },
-      { runId: succeededReviewerRun(storage, id) },
+      { runId: succeededReviewerRun(storage, id, reviewer) },
     );
     const stored = getReviewerVerdict(storage, id, "sha13bc0000")?.details ?? "";
     expect(stored).not.toContain("a".repeat(36));

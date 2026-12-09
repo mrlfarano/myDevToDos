@@ -8,7 +8,11 @@ import { type CompleteRunPayload, completeRun } from "./runners.js";
 import { appendRunEvent, recordRunSegments } from "./runs.js";
 export type FinishOutcome =
   | { ok: true; duplicate: boolean }
-  | { ok: false; error: "run_not_found" | "run_already_finished"; status: string | null };
+  | {
+      ok: false;
+      error: "run_not_found" | "run_already_finished" | "invalid_payload" | "run_lease_expired";
+      status: string | null;
+    };
 /** What the transaction decided about the result; passed to `finishRun`'s callback. */
 export type FinishResult = {
   /** The stored status of the run; for a refused result it is not reported. */
@@ -20,6 +24,13 @@ function storeRunEvents(storage: Storage, runId: string, payload: CompleteRunPay
   if (!payload.events) return;
   for (const event of payload.events) {
     appendRunEvent(storage, runId, event.eventType, redactEventPayload(event.payload));
+  }
+  if (typeof payload.eventsDropped === "number" && payload.eventsDropped > 0) {
+    // The transcript on record is shorter than the run's: said here, not discovered later.
+    appendRunEvent(storage, runId, "run.events_dropped", {
+      dropped: payload.eventsDropped,
+      kept: payload.events.length,
+    });
   }
   recordRunSegments(storage, runId, payload.events, payload.sessionId ?? null);
 }
@@ -44,19 +55,28 @@ export function finishRun(
   payload: CompleteRunPayload,
   inTransaction?: (result: FinishResult) => void,
 ): FinishOutcome {
+  // The status is checked at runtime, not only by the TypeScript type: a result with
+  // another status would be stored as the run's terminal state.
+  const status = payload?.status;
+  if (status !== "succeeded" && status !== "failed" && status !== "blocked") {
+    return { ok: false, error: "invalid_payload", status: null };
+  }
   const fingerprint = sha256(JSON.stringify(payload ?? null));
   const REJECTED_PREFIX = "rejected:";
   storage.db.exec("BEGIN IMMEDIATE");
   let outcome: FinishOutcome;
   try {
     const run = storage.db
-      .prepare(`SELECT status, result_sha256, blocked_reason, work_item_id FROM runs WHERE id = ?`)
+      .prepare(
+        `SELECT status, result_sha256, blocked_reason, work_item_id, lease_expires_at FROM runs WHERE id = ?`,
+      )
       .get(runId) as
       | {
           status: string;
           result_sha256: string | null;
           blocked_reason: string | null;
           work_item_id: string;
+          lease_expires_at: string | null;
         }
       | undefined;
     if (!run || run.work_item_id !== workItemId) {
@@ -81,6 +101,21 @@ export function finishRun(
         }
         outcome = { ok: false, error: "run_already_finished", status: run.status };
       }
+    } else if (run.lease_expires_at !== null && run.lease_expires_at < new Date().toISOString()) {
+      // The run's lease ran out before this result arrived. The run is lost like the
+      // sweeper would mark it, now; the result is kept as evidence and never applied.
+      storeRunEvents(storage, runId, payload);
+      const now = new Date().toISOString();
+      storage.db
+        .prepare(
+          `UPDATE runs SET status = 'failed', blocked_reason = 'lease_expired', updated_at = ? WHERE id = ?`,
+        )
+        .run(now, runId);
+      appendEvent(storage, workItemId, "run.lost", { runId, reason: "lease_expired", late: true });
+      storage.db
+        .prepare(`UPDATE runs SET result_sha256 = ? WHERE id = ?`)
+        .run(`${REJECTED_PREFIX}${fingerprint}`, runId);
+      outcome = { ok: false, error: "run_lease_expired", status: "failed" };
     } else {
       storeRunEvents(storage, runId, payload);
       if (payload.pullRequest) {

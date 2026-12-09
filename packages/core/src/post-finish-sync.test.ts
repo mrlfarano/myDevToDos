@@ -133,24 +133,26 @@ describe("syncCiForWorkItem", () => {
     storage.db
       .prepare(
         `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
-         VALUES (?, 4, ?, 'head77', 'b', datetime('now'))`,
+         VALUES (?, 4, ?, 'head77abc', 'b', datetime('now'))`,
       )
       .run(workItemId, PR_URL);
     const calls = routeFetch((url) =>
-      url.includes("/check-runs")
-        ? {
-            check_runs: [
-              { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
-              { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
-            ],
-          }
-        : SUITES_DONE,
+      url.includes("/pulls/4")
+        ? prRead("head77abc")
+        : url.includes("/check-runs")
+          ? {
+              check_runs: [
+                { name: "verify (22)", conclusion: "success", app: { slug: "github-actions" } },
+                { name: "verify (24)", conclusion: "success", app: { slug: "github-actions" } },
+              ],
+            }
+          : SUITES_DONE,
     );
 
     await syncCiForWorkItem(storage, workItemId);
 
     const status = storage.db
-      .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'head77'`)
+      .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'head77abc'`)
       .get(workItemId) as { status: string };
     expect(status.status).toBe("success");
     expect(calls.map((call) => call.url.split("/").slice(-1)[0])).toEqual([
@@ -161,7 +163,7 @@ describe("syncCiForWorkItem", () => {
     storage.db.close();
   });
 
-  it("keeps the cached CI status and records an event when GitHub cannot read the commit", async () => {
+  it("marks a cached success as unknown and records an event when GitHub cannot read the commit", async () => {
     const storage = openStorage(":memory:");
     const workItemId = "github:78";
     storage.db
@@ -186,11 +188,62 @@ describe("syncCiForWorkItem", () => {
     const status = storage.db
       .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'head78abc'`)
       .get(workItemId) as { status: string };
-    expect(status.status).toBe("success");
+    // Nobody can vouch for the success any more: it stops counting until a read confirms it.
+    expect(status.status).toBe("unknown");
     const events = storage.db
       .prepare(`SELECT event_type FROM event_ledger WHERE stream_id = ? ORDER BY id`)
       .all(workItemId) as { event_type: string }[];
     expect(events.map((e) => e.event_type)).toContain("ci.sync_failed");
+    storage.db.close();
+  });
+
+  it("is not success while an Actions suite is still running, even when every named check concluded", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:95";
+    seedItem(storage, id, "verify");
+    seedPr(storage, id, PR_URL, "head95abc");
+    // A job that has not started yet has no check run; the suite says CI is not done.
+    routeFetch((url) => {
+      if (url.includes("/pulls/4")) return prRead("head95abc");
+      if (url.includes("/check-runs")) {
+        return {
+          check_runs: [{ name: "verify", conclusion: "success", app: { slug: "github-actions" } }],
+        };
+      }
+      return {
+        check_suites: [{ id: 1, status: "in_progress", app: { slug: "github-actions" } }],
+      };
+    });
+
+    await syncCiForWorkItem(storage, id);
+
+    expect(
+      storage.db
+        .prepare(
+          `SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = 'head95abc'`,
+        )
+        .get(id),
+    ).toMatchObject({ status: "pending" });
+    storage.db.close();
+  });
+
+  it("refuses a pull request answer that is not the pull request it asked about", async () => {
+    const storage = openStorage(":memory:");
+    const id = "github:96";
+    seedItem(storage, id, "verify");
+    seedPr(storage, id, PR_URL, "head96abc");
+    const calls = routeFetch(() => SUITES_DONE);
+
+    await expect(syncCiForWorkItem(storage, id)).resolves.toBeUndefined();
+
+    expect(calls.some((call) => call.url.includes("/check-runs"))).toBe(false);
+    const events = storage.db
+      .prepare(
+        `SELECT payload FROM event_ledger WHERE stream_id = ? AND event_type = 'ci.sync_failed'`,
+      )
+      .all(id) as { payload: string }[];
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0]?.payload ?? "{}").message).toContain("not pull request #4");
     storage.db.close();
   });
 
@@ -418,10 +471,18 @@ describe("syncCiForWorkItem", () => {
     seedPr(storage, "github:85", "https://github.com/org/repo/pull/5", "head85abc", 5);
     const calls = routeFetch((url) => {
       if (url.includes("/pulls/3")) {
-        return { number: 3, state: "open", head: { sha: "head83abc" } };
+        return {
+          ...prRead("head83abc"),
+          number: 3,
+          html_url: "https://github.com/org/repo/pull/3",
+        };
       }
       if (url.includes("/pulls/5")) {
-        return { number: 5, state: "open", head: { sha: "head85abc" } };
+        return {
+          ...prRead("head85abc"),
+          number: 5,
+          html_url: "https://github.com/org/repo/pull/5",
+        };
       }
       if (url.includes("/check-runs")) return { check_runs: [] };
       return { check_suites: [] };

@@ -157,4 +157,9 @@ ALTER TABLE verdicts ADD COLUMN run_id TEXT;
 ALTER TABLE gate_check_runs ADD COLUMN conclusion TEXT;
 ALTER TABLE gate_check_runs ADD COLUMN detail TEXT;
 `,
+  `
+-- The criteria digest a run was assigned, stored when the run is claimed. A verdict is
+-- judged against this assignment, never against a digest the caller chooses.
+ALTER TABLE runs ADD COLUMN criteria_sha256 TEXT;
+`,
 ];

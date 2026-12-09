@@ -7,12 +7,16 @@ const pem = privateKey.export({ type: "pkcs1", format: "pem" }) as string;
 
 describe("publishGateCheck (T1.15)", () => {
   const fetchMock = vi.fn();
+  let savedRepo: string | undefined;
 
   beforeEach(() => {
     vi.stubGlobal("fetch", fetchMock);
     process.env.GITHUB_APP_ID = "1";
     process.env.GITHUB_APP_PRIVATE_KEY = pem;
     process.env.GITHUB_APP_INSTALLATION_ID = "42";
+    // A token is issued only for the repository the control plane serves.
+    savedRepo = process.env.GITHUB_REPO;
+    process.env.GITHUB_REPO = "repo";
   });
 
   afterEach(() => {
@@ -21,6 +25,8 @@ describe("publishGateCheck (T1.15)", () => {
     delete process.env.GITHUB_APP_ID;
     delete process.env.GITHUB_APP_PRIVATE_KEY;
     delete process.env.GITHUB_APP_INSTALLATION_ID;
+    if (savedRepo === undefined) delete process.env.GITHUB_REPO;
+    else process.env.GITHUB_REPO = savedRepo;
   });
 
   it("posts mydevtodos/gates check on head sha", async () => {

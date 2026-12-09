@@ -91,19 +91,44 @@ export function recordReviewerVerdict(
   if (context.candidateSha && context.candidateSha !== commitSha) {
     return refuse("candidate_mismatch");
   }
-  if (context.runStatus && context.runStatus !== "succeeded") {
-    return refuse("verdict_requires_successful_run");
+  // A verdict is evidence for the assignment of its run: the candidate head and the
+  // criteria digest the run was given when it was claimed. The run row is the record of
+  // that assignment; a status, head or digest the caller sends along is checked against
+  // it, never trusted in its place. (Callers without a run are the tests and scripts.)
+  let assignedCriteriaSha256: string | null = null;
+  if (context.runId) {
+    const run = storage.db
+      .prepare(`SELECT status, head_sha, criteria_sha256 FROM runs WHERE id = ? AND runner_id = ?`)
+      .get(context.runId, runner.id) as
+      | { status: string; head_sha: string | null; criteria_sha256: string | null }
+      | undefined;
+    if (!run) return refuse("run_not_found");
+    if (run.status !== "succeeded") return refuse("verdict_requires_successful_run");
+    if (run.head_sha && run.head_sha !== commitSha) return refuse("candidate_mismatch");
+    assignedCriteriaSha256 = run.criteria_sha256;
+  } else {
+    if (context.runStatus && context.runStatus !== "succeeded") {
+      return refuse("verdict_requires_successful_run");
+    }
+    assignedCriteriaSha256 = input.criteriaSha256 ?? null;
   }
-  // A verdict is evidence for the criteria the run was assigned. When the issue changed
-  // after the assignment, the authorization on the item is stale or its digest differs,
-  // and the verdict cannot stand for the item as it is now.
+  // A verdict is evidence for the candidate as it stands: another commit than the
+  // pull request's head is refused before anything else is weighed.
+  const candidate = getPullRequest(storage, workItemId)?.headSha ?? null;
+  if (candidate && candidate !== commitSha) return refuse("candidate_mismatch");
+  // When the issue changed after the assignment, the authorization on the item is stale
+  // or its digest differs, and the verdict cannot stand for the item as it is now.
   const authorization = getAuthorizationState(storage, workItemId);
   if (
     authorization.criteriaSha256 === null ||
     authorization.stale ||
-    (input.criteriaSha256 && input.criteriaSha256 !== authorization.criteriaSha256)
+    assignedCriteriaSha256 === null ||
+    assignedCriteriaSha256 !== authorization.criteriaSha256
   ) {
     return refuse("criteria_changed");
+  }
+  if (input.criteriaSha256 && input.criteriaSha256 !== assignedCriteriaSha256) {
+    return refuse("assignment_mismatch");
   }
   const result = submitVerdict(
     storage,

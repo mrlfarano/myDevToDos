@@ -8,7 +8,7 @@ import {
   isRequiredCiCheckName,
   refreshCiCacheFromChecks,
 } from "./github.js";
-import { sha256 } from "./ids.js";
+import { criteriaDigest } from "./ids.js";
 import { type IssueSnapshot, ingestIssueSnapshot } from "./store.js";
 
 const PIPELINE: PipelineV0 = (() => {
@@ -225,7 +225,7 @@ describe("verify gate", () => {
       "pass",
       "reviewer-runner",
       undefined,
-      sha256("criteria"),
+      criteriaDigest("x", "criteria"),
       reviewerRun(storage, id),
     );
     expect(canLeaveVerify(storage, id).allowed).toBe(true);
@@ -268,6 +268,61 @@ describe("verify gate", () => {
     storage.db.close();
   });
 
+  it("does not count a CI success that nobody confirmed within the maximum age", () => {
+    // With an App configured, CI is read from GitHub: a success older than the cache's
+    // maximum age says nothing about the head now, and stops counting until a read.
+    const previous = ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_INSTALLATION_ID"].map(
+      (name) => [name, process.env[name]] as const,
+    );
+    process.env.GITHUB_APP_ID = "1";
+    process.env.GITHUB_APP_PRIVATE_KEY = "not-a-key";
+    process.env.GITHUB_APP_INSTALLATION_ID = "1";
+    try {
+      const storage = openStorage(":memory:");
+      const id = "github:21";
+      storage.db
+        .prepare(
+          `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+           VALUES (?, 'github', '21', 't', 'criteria', ?, 'verify', ?, 0, datetime('now'))`,
+        )
+        .run(id, criteriaDigest("x", "criteria"), criteriaDigest("x", "criteria"));
+      storage.db
+        .prepare(
+          `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+           VALUES (?, 1, 'u', 'abc21ab', 'b', datetime('now'))`,
+        )
+        .run(id);
+      recordCiStatus(storage, id, "abc21ab", "success");
+      recordVerdict(
+        storage,
+        id,
+        "abc21ab",
+        "reviewer",
+        "pass",
+        "r",
+        undefined,
+        undefined,
+        reviewerRun(storage, id),
+      );
+      const age = (ms: number) =>
+        storage.db
+          .prepare("UPDATE gate_ci_cache SET updated_at = ? WHERE work_item_id = ?")
+          .run(new Date(Date.now() - ms).toISOString(), id);
+      age(16 * 60_000);
+      const stale = canLeaveVerify(storage, id);
+      expect(stale.allowed).toBe(false);
+      if (!stale.allowed) expect(stale.missing).toEqual(["ci_success"]);
+      age(60_000);
+      const fresh = canLeaveVerify(storage, id);
+      if (!fresh.allowed) expect(fresh.missing).not.toContain("ci_success");
+    } finally {
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
   it("returns review_entered when gate allows label move to review", () => {
     const storage = openStorage(":memory:");
     const id = "github:10";
@@ -276,7 +331,7 @@ describe("verify gate", () => {
         `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
          VALUES (?, 'github', '10', 't', 'criteria', ?, 'verify', ?, 0, datetime('now'))`,
       )
-      .run(id, sha256("criteria"), sha256("criteria"));
+      .run(id, criteriaDigest("x", "criteria"), criteriaDigest("x", "criteria"));
     storage.db
       .prepare(
         `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
@@ -323,7 +378,7 @@ describe("verify gate", () => {
         `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
          VALUES (?, 'github', '11', 't', 'v1', ?, 'verify', ?, 0, datetime('now'))`,
       )
-      .run(id, sha256("v1"), sha256("v1"));
+      .run(id, criteriaDigest("t", "v1"), criteriaDigest("t", "v1"));
     storage.db
       .prepare(
         `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)

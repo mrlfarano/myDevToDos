@@ -47,6 +47,22 @@ export function authorizationStateOf(item: {
   const criteriaSha256 = item.delegate_body_sha256 ?? null;
   return { criteriaSha256, stale, valid: criteriaSha256 !== null && !stale };
 }
+/** How old a successful CI read may be, in milliseconds (default 15 minutes). */
+export function ciMaxAgeMs(): number {
+  const raw = Number(process.env.MDT_CI_MAX_AGE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 15 * 60_000;
+}
+/** Whether a stored CI success is still current; see `canLeaveVerify`. */
+export function ciEvidenceCurrent(updatedAt: string | null, now = Date.now()): boolean {
+  const appConfigured = Boolean(
+    process.env.GITHUB_APP_ID &&
+      process.env.GITHUB_APP_PRIVATE_KEY &&
+      process.env.GITHUB_APP_INSTALLATION_ID,
+  );
+  if (!appConfigured) return true;
+  const age = updatedAt ? now - Date.parse(updatedAt) : Number.POSITIVE_INFINITY;
+  return Number.isFinite(age) && age >= 0 && age <= ciMaxAgeMs();
+}
 export type GateCheckOptions = {
   /**
    * The authorization to judge, when it is not the stored one: a move to Review that
@@ -73,9 +89,12 @@ export function canLeaveVerify(
   const authorization = options.authorization ?? getAuthorizationState(storage, workItemId);
   if (!authorization.valid) missing.push("authorization");
   const ci = storage.db
-    .prepare(`SELECT status FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`)
-    .get(workItemId, headSha ?? "") as { status: string } | undefined;
-  if (ci?.status !== "success") missing.push("ci_success");
+    .prepare(`SELECT status, updated_at FROM gate_ci_cache WHERE work_item_id = ? AND head_sha = ?`)
+    .get(workItemId, headSha ?? "") as { status: string; updated_at: string | null } | undefined;
+  // A success counts only while it is current: with a GitHub App the control plane
+  // re-reads CI for every gate item on every pass, so a success nobody refreshed is
+  // evidence of a read that stopped, not of the head as it is now.
+  if (ci?.status !== "success" || !ciEvidenceCurrent(ci.updated_at)) missing.push("ci_success");
   if (missing.length > 0) {
     return { allowed: false, reason: "gate_blocked", missing };
   }
@@ -125,11 +144,26 @@ export function recordVerdict(
     runId,
   });
 }
+/** Whether a verdict was recorded for this commit of the item in this role. */
+export function hasVerdict(
+  storage: Storage,
+  workItemId: string,
+  commitSha: string,
+  role: string,
+): boolean {
+  return (
+    storage.db
+      .prepare(
+        `SELECT 1 FROM verdicts WHERE work_item_id = ? AND commit_sha = ? AND role = ? LIMIT 1`,
+      )
+      .get(workItemId, commitSha, role) !== undefined
+  );
+}
 export function recordCiStatus(
   storage: Storage,
   workItemId: string,
   headSha: string,
-  status: "success" | "pending" | "failure",
+  status: "success" | "pending" | "failure" | "unknown",
 ): void {
   storage.db
     .prepare(

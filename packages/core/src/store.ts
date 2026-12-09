@@ -2,7 +2,7 @@ import type { PipelineV0 } from "@mydevtodos/pipeline";
 import type { Storage } from "@mydevtodos/storage";
 import { appendEvent } from "@mydevtodos/storage";
 import { authorizationStateOf, tryEnterStage } from "./gates.js";
-import { newRunId, sha256, workItemId } from "./ids.js";
+import { criteriaDigest, newRunId, workItemId } from "./ids.js";
 import { currentStageKeyFromLabels, labelsIncludeAuthorization } from "./labels.js";
 import { findStageByKey } from "./pipeline.js";
 
@@ -154,7 +154,8 @@ function upsertWorkItem(
   enteredReview: boolean;
 } {
   const id = workItemId(snapshot.host, snapshot.hostId);
-  const bodySha = sha256(snapshot.body);
+  // The title is part of what the agent is asked for, so it is part of the digest.
+  const bodySha = criteriaDigest(snapshot.title, snapshot.body);
   let stageKey = currentStageKeyFromLabels(snapshot.labels);
   const existing = getWorkItem(storage, id);
   if (existing?.archived) {

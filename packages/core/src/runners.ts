@@ -369,13 +369,15 @@ export function claimNextRun(
     const result = storage.db
       .prepare(
         `UPDATE runs SET status = 'running', runner_id = ?, head_sha = ?, lease_expires_at = ?,
-          updated_at = ?
+          criteria_sha256 = ?, updated_at = ?
          WHERE id = ? AND status = 'queued' AND runner_id IS NULL`,
       )
       .run(
         runnerId,
         assignment.candidate?.headSha ?? null,
         leaseDeadline(leaseMs, now.getTime()),
+        // The assignment is evidence: the criteria digest the runner was given.
+        row.delegate_body_sha256 ?? null,
         now.toISOString(),
         row.id,
       );
@@ -393,6 +395,8 @@ export type CompleteRunPayload = {
   branch?: string | null;
   workspacePath?: string | null;
   events?: { eventType: string; payload: unknown }[];
+  /** How many of the run's oldest events the runner left out to fit the result size limit. */
+  eventsDropped?: number;
   pullRequest?: {
     url: string;
     number: number;
@@ -418,7 +422,8 @@ export function completeRun(
   storage.db
     .prepare(
       `UPDATE runs SET status = ?, session_id = COALESCE(?, session_id),
-        total_cost_usd = COALESCE(?, total_cost_usd), head_sha = COALESCE(?, head_sha),
+        total_cost_usd = COALESCE(?, total_cost_usd),
+        head_sha = CASE WHEN role = 'reviewer' THEN head_sha ELSE COALESCE(?, head_sha) END,
         branch = COALESCE(?, branch), workspace_path = COALESCE(?, workspace_path),
         blocked_reason = COALESCE(?, blocked_reason), result_sha256 = COALESCE(?, result_sha256),
         updated_at = ?

@@ -65,15 +65,18 @@ describe("independent verdict", () => {
          VALUES (?, 1, 'u', 'deadbeef', 'b', datetime('now'))`,
       )
       .run(id);
+    // The run was claimed with the item's authorized criteria and its candidate head.
     const runId = "run-7";
     storage.db
       .prepare(
-        `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, created_at, updated_at)
-         VALUES (?, ?, 'verify', 'run-7:entry', 'reviewer', 'succeeded', datetime('now'), datetime('now'))`,
+        `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, runner_id, head_sha,
+           criteria_sha256, created_at, updated_at)
+         VALUES (?, ?, 'verify', 'run-7:entry', 'reviewer', 'succeeded', ?, 'deadbeef', 'assigned-digest',
+           datetime('now'), datetime('now'))`,
       )
-      .run(runId, id);
-    const context = { runStatus: "succeeded" as const, candidateSha: "deadbeef", runId };
-    // The issue changed after the assignment: the verdict is for criteria nobody authorized.
+      .run(runId, id, reviewer.id);
+    const context = { runId };
+    // A digest the caller sends that is not the assigned one proves nothing.
     expect(
       recordReviewerVerdict(
         storage,
@@ -82,15 +85,15 @@ describe("independent verdict", () => {
         { verdict: "pass", commitSha: "deadbeef", criteriaSha256: "older-digest" },
         context,
       ),
-    ).toEqual({ accepted: false, reason: "criteria_changed" });
+    ).toEqual({ accepted: false, reason: "assignment_mismatch" });
     expect(getReviewerVerdict(storage, id, "deadbeef")).toBeNull();
-    // The assigned criteria are the authorized ones.
+    // Without any caller digest the assignment stored with the run decides.
     expect(
       recordReviewerVerdict(
         storage,
         reviewer,
         id,
-        { verdict: "pass", commitSha: "deadbeef", criteriaSha256: "assigned-digest" },
+        { verdict: "pass", commitSha: "deadbeef" },
         context,
       ),
     ).toEqual({ accepted: true, verdict: "pass", commitSha: "deadbeef" });
@@ -98,6 +101,53 @@ describe("independent verdict", () => {
     expect(stored?.verdict).toBe("pass");
     expect(stored?.criteriaSha256).toBe("assigned-digest");
     expect(stored?.runId).toBe(runId);
+    storage.db.close();
+  });
+
+  it("refuses a verdict whose run was assigned criteria that are not the authorized ones", () => {
+    const storage = openStorage(":memory:");
+    const reviewer = registerRunner(storage, "rev", "rev-token", "reviewer");
+    const id = "github:9";
+    storage.db
+      .prepare(
+        `INSERT INTO work_items (id, host, host_id, title, body, body_sha256, stage_key, delegate_body_sha256, authorization_stale, updated_at)
+         VALUES (?, 'github', '9', 't', 'b', 'x', 'verify', 'authorized-now', 0, datetime('now'))`,
+      )
+      .run(id);
+    storage.db
+      .prepare(
+        `INSERT INTO pull_requests (work_item_id, number, url, head_sha, branch, updated_at)
+         VALUES (?, 1, 'u', 'deadbeef', 'b', datetime('now'))`,
+      )
+      .run(id);
+    storage.db
+      .prepare(
+        `INSERT INTO runs (id, work_item_id, stage_key, stage_entry_key, role, status, runner_id, head_sha,
+           criteria_sha256, created_at, updated_at)
+         VALUES ('run-9', ?, 'verify', 'run-9:entry', 'reviewer', 'succeeded', ?, 'deadbeef', 'assigned-then',
+           datetime('now'), datetime('now'))`,
+      )
+      .run(id, reviewer.id);
+    expect(
+      recordReviewerVerdict(
+        storage,
+        reviewer,
+        id,
+        { verdict: "pass", commitSha: "deadbeef" },
+        { runId: "run-9" },
+      ),
+    ).toEqual({ accepted: false, reason: "criteria_changed" });
+    // A run that is not this runner's is no assignment at all.
+    expect(
+      recordReviewerVerdict(
+        storage,
+        reviewer,
+        id,
+        { verdict: "pass", commitSha: "deadbeef" },
+        { runId: "run-other" },
+      ),
+    ).toEqual({ accepted: false, reason: "run_not_found" });
+    expect(getReviewerVerdict(storage, id, "deadbeef")).toBeNull();
     storage.db.close();
   });
 

@@ -72,7 +72,14 @@ export const TOKEN_PERMISSIONS = {
  * the full name is refused with 422 as "not accessible to the parent installation". */
 export function servedRepositoryScope(): Pick<InstallationTokenScope, "repositories"> {
   const repo = process.env.GITHUB_REPO?.trim();
-  return repo ? { repositories: [repo] } : {};
+  // A token without a repository would reach every repository of the installation.
+  // The control plane names the repository it serves, or issues no token at all.
+  if (!repo) {
+    throw new Error(
+      "GITHUB_REPO is not set on the control plane: no installation token is issued for every repository of the installation",
+    );
+  }
+  return { repositories: [repo] };
 }
 export async function createInstallationAccessToken(
   config: GitHubAppConfig,
@@ -138,6 +145,7 @@ async function readAllPages<T>(
   listKey: string,
 ): Promise<T[]> {
   const items: T[] = [];
+  let complete = false;
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     const separator = path.includes("?") ? "&" : "?";
     const response = await fetch(
@@ -152,7 +160,13 @@ async function readAllPages<T>(
       ? (body as T[])
       : (((body as Record<string, unknown>)[listKey] as T[] | undefined) ?? []);
     items.push(...batch);
-    if (batch.length < PER_PAGE) break;
+    if (batch.length < PER_PAGE) {
+      complete = true;
+      break;
+    }
+  }
+  if (!complete) {
+    throw new Error(`${what}: more than ${MAX_PAGES} pages; a partial list is not evaluated`);
   }
   return items;
 }
@@ -238,6 +252,21 @@ export async function getPullRequestHead(params: {
     base?: { ref?: string };
   };
   const body = await readJson<Raw>(response, "pull request read");
+  // The answer must be this pull request of this repository: anything else (another
+  // number, a link elsewhere, a head without a commit) is not evidence of a candidate.
+  const expectedPrefix = `https://${process.env.GITHUB_HOST ?? "github.com"}/${params.owner}/${params.repo}/pull/${params.number}`;
+  if (
+    body?.number !== params.number ||
+    typeof body.state !== "string" ||
+    typeof body.head?.sha !== "string" ||
+    body.head.sha.length < 7 ||
+    typeof body.html_url !== "string" ||
+    !body.html_url.startsWith(expectedPrefix)
+  ) {
+    throw new Error(
+      `pull request read: the answer is not pull request #${params.number} of ${params.owner}/${params.repo}`,
+    );
+  }
   return {
     number: body.number,
     state: body.state,

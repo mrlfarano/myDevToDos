@@ -49,6 +49,22 @@ describe("GitHub App REST helpers (T1.8)", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toContain("/commits/abc/check-runs");
   });
 
+  it("refuses a list longer than the page limit instead of reading part of it", async () => {
+    // Twenty full pages and still a next page: the list is not evaluated at all.
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => '<https://api.github.com/x?page=2>; rel="next"' },
+      json: async () => ({
+        check_runs: Array.from({ length: 100 }, (_, index) => ({ id: index })),
+      }),
+    });
+    await expect(
+      listCommitCheckRuns({ owner: "org", repo: "repo", ref: "abc", token: "ghs_test" }),
+    ).rejects.toThrow("more than 20 pages; a partial list is not evaluated");
+    expect(fetchMock).toHaveBeenCalledTimes(20);
+  });
+
   it("creates draft pull request with draft flag", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
@@ -96,7 +112,9 @@ describe("GitHub App REST helpers (T1.8)", () => {
       await mint(TOKEN_PERMISSIONS.implementerRun);
       await mint(TOKEN_PERMISSIONS.issueSync);
       delete process.env.GITHUB_REPO;
-      await mint(TOKEN_PERMISSIONS.controlPlane);
+      expect(() => mint(TOKEN_PERMISSIONS.controlPlane)).toThrow("GITHUB_REPO is not set");
+      // Three requests in all: without a served repository there is no fourth.
+      expect(fetchMock).toHaveBeenCalledTimes(3);
 
       expect(fetchMock.mock.calls[0]?.[0]).toContain("/app/installations/456/access_tokens");
       // The repository scope is the bare name; GitHub refuses `owner/name`.
@@ -111,10 +129,6 @@ describe("GitHub App REST helpers (T1.8)", () => {
       expect(bodyOf(2)).toEqual({
         permissions: { issues: "read" },
         repositories: ["repo"],
-      });
-      // No served repository configured: the token still carries only its permissions.
-      expect(bodyOf(3)).toEqual({
-        permissions: { checks: "write", contents: "read", pull_requests: "read" },
       });
       expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: "POST" });
     } finally {
