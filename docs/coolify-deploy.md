@@ -60,11 +60,12 @@ with `docker/control-plane.Dockerfile`, and set:
 | `PORT` | `8080` | The container listens here. |
 | `SQLITE_PATH` | `/data/mydevtodos.sqlite` | Keeps the data on the volume. |
 | `STATIC_ROOT` | `/app/packages/web/dist` | Serves the web app. |
-| `MDT_RUNNER_SETUP_TOKEN` | `openssl rand -hex 32` | Operator routes and runner registration. Without it these routes answer 503. |
+| `MDT_RUNNER_SETUP_TOKEN` | `openssl rand -hex 32` | Operator routes. Without it these routes answer 503. Keep it off runner hosts. |
+| `MDT_IMPLEMENTER_SETUP_TOKEN` | `openssl rand -hex 32`, or unset | Implementer runner registration without the operator token. While it is unset, registration accepts the operator token. |
 | `MDT_REVIEWER_SETUP_TOKEN` | `openssl rand -hex 32`, different from the one above | Reviewer runner registration. Without it reviewers cannot register and no item passes Verify. |
 | `GITHUB_OWNER`, `GITHUB_REPO` | `mrlfarano`, `myDevToDos` (or your fork's owner and name) | Reading CI for pull requests of this repository; gate checks only for them. |
 | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY` | From [github-app.md](github-app.md) | Reading check runs through the App and publishing the `mydevtodos/gates` check. Without the App, set `GITHUB_TOKEN` to a token that can read check runs instead. |
-| `GITHUB_TOKEN` | A fine-grained token with **issues: read** for this repository | `POST /api/v1/integrations/github/sync`, which reads open issues when an item is edited outside the issue. The App can take over only when it has the `issues: read` permission; the manifest in this repository does not request it yet. |
+| `GITHUB_TOKEN` | A fine-grained token with **issues: read** for this repository | `POST /api/v1/integrations/github/sync`, which reads open issues when an item is edited outside the issue. The App takes over only when it has the `issues: read` permission: the manifest in this repository requests it, an App created before Dec 9, 2026 needs it added by hand ([github-app.md](github-app.md)). |
 | `MDT_BOARD_TOKEN` | optional, `openssl rand -hex 32` | When the application's URL is reachable from the public internet: the board and run transcripts then need `authorization: Bearer <token>`. The web UI sends no token yet, so leave it unset while the URL is private. |
 
 Optional: `MDT_CI_SYNC_INTERVAL_MS` (default `60000`), how often CI and the pull
@@ -74,6 +75,27 @@ yet, so without these reads the gate does not open.
 Add a **persistent volume** mounted at `/data`, and set the health check path to
 `/health`. (This can also be done via the Coolify MCP `create_application` tool or
 `POST /api/v1/applications`.)
+
+**Turn Auto Deploy off before Coolify can see a push.** A new application has
+Auto Deploy on, and Coolify's own git webhook deploys every push it sees, whatever
+CI says, from the moment the application's webhook exists. The workflow sets Auto
+Deploy off before each of its deployments, but it runs only after the first green
+CI run on `main`: until then that webhook is the only thing that deploys. So turn
+it off when you create the application, before you connect the repository's
+webhook:
+
+- In the dashboard: application → **Advanced** → Auto Deploy off.
+- Through the API: `POST /api/v1/applications` takes
+  `"is_auto_deploy_enabled": false`; for an existing application,
+  `PATCH /api/v1/applications/{uuid}` with `{"is_auto_deploy_enabled": false}`.
+- Check it, with the API token of step 2 and the UUID of step 3:
+
+  ```
+  curl -sS "$COOLIFY_URL/api/v1/applications/$COOLIFY_APP_UUID" \
+    -H "Authorization: Bearer $COOLIFY_TOKEN" | jq .settings.is_auto_deploy_enabled
+  ```
+
+  It must answer `false`.
 
 The application's own URL is whatever domain you give it in Coolify. A dashboard
 that only the tailnet can reach does not make that URL private: check the domain
@@ -118,7 +140,7 @@ Settings → Secrets and variables → Actions:
 | Secret | `COOLIFY_TOKEN` | the API token from step 2 |
 | Secret | `TS_OAUTH_CLIENT_ID` | Tailscale OAuth client id |
 | Secret | `TS_OAUTH_SECRET` | Tailscale OAuth client secret |
-| Variable, optional | `COOLIFY_HEALTH_URL` | `https://<application URL>/health`; when set, the workflow fails if the endpoint does not answer within two minutes after the deployment |
+| Variable, optional | `COOLIFY_HEALTH_URL` | `https://<application URL>/health`; when set, the workflow fails unless the endpoint answers HTTP 200 with `"status": "ok"` within two minutes after the deployment finished. Not checked when `COOLIFY_WAIT` is `false`. |
 | Variable, optional | `COOLIFY_WAIT` | `true` (default): the workflow waits until the deployment finishes and fails when it fails. `false`: it stops after Coolify accepts the request. |
 | Variable, optional | `COOLIFY_WAIT_SECONDS` | `900` (default): how long to wait for the deployment. |
 
@@ -147,7 +169,9 @@ with a token that cannot do every step.
    commit: Coolify builds what the application is pinned to, which is why the pin
    is set and read back first.
 7. It waits for the deployment to finish and, when `COOLIFY_HEALTH_URL` is set,
-   checks that the health endpoint answers `"status": "ok"`.
+   checks that the health endpoint answers HTTP 200 with `"status": "ok"`. With
+   `COOLIFY_WAIT=false` it stops once Coolify accepts the request and runs no
+   health check: the new version is not running yet at that point.
 
 Auto Deploy is the one setting the workflow changes on the application. With it
 on, Coolify's own git webhook deploys every push it sees, including a commit
@@ -157,10 +181,16 @@ failed CI run never triggers a deploy. A manual deploy (the dashboard's Deploy
 button, the MCP `deploy` tool) deploys the pinned commit, the last one this
 workflow deployed, until someone changes the pin or turns Auto Deploy on.
 
+The workflow is the only writer of the pin. Coolify reads the pin when it queues
+a deployment, so a pin changed by hand between the workflow's pin step and its
+deploy step would decide what is built; the two run seconds apart in one job,
+and the read-back in between stops the job when the pin is not the tested commit.
+
 ## Checking a deployment
 
 1. The workflow log names the commit, the application, the deployment id and
-   ends with "Deployment … finished" and "Health check passed".
+   ends with "Deployment … finished" and "Health check passed" (no health line
+   when `COOLIFY_HEALTH_URL` is unset or `COOLIFY_WAIT` is `false`).
 2. In Coolify, the application shows the deployment and the commit it is pinned
    to (Source → Commit SHA).
 3. From a machine that can reach the application:

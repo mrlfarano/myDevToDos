@@ -214,20 +214,24 @@ jobs:
           done
 
       - name: Health check
-        if: steps.check.outputs.configured == 'true' && vars.COOLIFY_HEALTH_URL != ''
+        # Only after a deployment the job waited for: without COOLIFY_WAIT the new
+        # version is not running yet, and an answer would say nothing about it.
+        if: steps.check.outputs.configured == 'true' && vars.COOLIFY_HEALTH_URL != '' && (vars.COOLIFY_WAIT || 'true') == 'true'
         env:
           HEALTH_URL: ${{ vars.COOLIFY_HEALTH_URL }}
         run: |
           set -euo pipefail
-          # The control plane answers 200 also with "status": "degraded"; only "ok" passes.
+          # The endpoint must answer HTTP 200, and the control plane answers 200 also
+          # with "status": "degraded": only "ok" passes.
           for _ in $(seq 1 12); do
-            body="$(curl -sS --max-time 10 "$HEALTH_URL" 2>/dev/null || true)"
-            if [ "$(printf '%s' "$body" | jq -r '.status // empty' 2>/dev/null || true)" = "ok" ]; then
+            code="$(curl -sS --max-time 10 -o "$RUNNER_TEMP/health.json" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null || true)"
+            if [ "$code" = "200" ] && \
+               [ "$(jq -r '.status // empty' "$RUNNER_TEMP/health.json" 2>/dev/null || true)" = "ok" ]; then
               echo "Health check passed: $HEALTH_URL"
-              echo "$body"
+              cat "$RUNNER_TEMP/health.json"
               exit 0
             fi
             sleep 10
           done
-          echo "::error title=Deploy failed::Health check did not answer status ok within two minutes: $HEALTH_URL"
+          echo "::error title=Deploy failed::Health check did not answer HTTP 200 with status ok within two minutes: $HEALTH_URL (last HTTP ${code:-none})"
           exit 1
