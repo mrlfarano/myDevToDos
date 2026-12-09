@@ -1,27 +1,55 @@
 import { type RunEvent, runClaudeHeadless } from "@mydevtodos/adapters-claude";
 import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
-import { commitAgentChanges, hasUnpublishedChanges } from "./agent-commit.js";
+import { commitAgentChanges, hasUnpublishedChanges, overlayFilesInDiff } from "./agent-commit.js";
 import { pushBranchAndOpenDraftPr } from "./github-publish.js";
 import { overlayPreparedConfig } from "./overlay-config.js";
 import { writePreparedClaudeConfig } from "./prepared-settings.js";
 import { reviewCandidate } from "./review-candidate.js";
 import { createRunWorkspace, keepWorkspace, removeWorkspace } from "./workspace.js";
 
-async function fetchInstallationToken(runnerToken: string): Promise<string | null> {
+type InstallationToken = { token: string } | { error: string; status: number | null };
+
+/**
+ * Asks the control plane for the token of this run. A refusal or a failed request is
+ * returned with its reason and never read as "publish with whatever this user has".
+ */
+async function fetchInstallationToken(runnerToken: string): Promise<InstallationToken> {
   const base = (process.env.MDT_CONTROL_PLANE_URL ?? "http://127.0.0.1:8080").replace(/\/$/, "");
-  if (!runnerToken) return null;
+  if (!runnerToken) return { error: "the runner has no session token", status: null };
   try {
     const response = await fetch(`${base}/api/v1/github/installation-token`, {
       method: "POST",
       headers: { authorization: `Bearer ${runnerToken}` },
       signal: AbortSignal.timeout(15_000),
     });
-    if (!response.ok) return null;
-    const body = (await response.json()) as { token: string };
-    return body.token;
-  } catch {
-    return null;
+    const body = (await response.json().catch(() => ({}))) as {
+      token?: unknown;
+      error?: unknown;
+      message?: unknown;
+    };
+    if (!response.ok || typeof body.token !== "string") {
+      const code = typeof body.error === "string" ? body.error : `HTTP ${response.status}`;
+      const detail = typeof body.message === "string" ? `: ${body.message}` : "";
+      return { error: `${code}${detail}`, status: response.status };
+    }
+    return { token: body.token };
+  } catch (error) {
+    return { error: describe(error), status: null };
   }
+}
+
+/** How a candidate reaches GitHub: through a token of this run (default) or, by the
+ * operator's explicit choice on this runner, through the signed-in gh and git. */
+export type PublishMode = "app" | "gh";
+export function publishMode(): PublishMode {
+  return process.env.MDT_PUBLISH_MODE === "gh" ? "gh" : "app";
+}
+export function assertPublishMode(): PublishMode {
+  const raw = process.env.MDT_PUBLISH_MODE;
+  if (raw !== undefined && raw !== "app" && raw !== "gh") {
+    throw new Error(`MDT_PUBLISH_MODE is "${raw}"; it is app (default) or gh`);
+  }
+  return publishMode();
 }
 
 import { buildAgentEnv } from "./agent-env.js";
@@ -50,6 +78,8 @@ export type ExecuteResult = {
 /** Reasons a run fails after its agent session, recorded on the run and in the event log. */
 export type PublishBlockReason =
   | "publish_not_configured"
+  | "installation_token_refused"
+  | "overlay_committed"
   | "no_candidate_changes"
   | "publish_failed";
 
@@ -90,13 +120,24 @@ export async function executeRun(
         events,
       };
     }
-    const token = await fetchInstallationToken(runnerToken);
+    const minted = await fetchInstallationToken(runnerToken);
+    if ("error" in minted) {
+      // The reviewer reads the candidate from the repository; a token is only for
+      // reading GitHub, so the review goes on without it and the reason is on record.
+      events.push({
+        eventType: "error",
+        payload: {
+          message: `installation token not issued for the review (${minted.error}); GitHub is read without it`,
+          reason: "installation_token_refused",
+        },
+      });
+    }
     try {
       const result = await reviewCandidate({
         repoRoot,
         assignment,
         candidate,
-        installationToken: token,
+        installationToken: "token" in minted ? minted.token : null,
         maxTurns: maxTurnsFromEnv("MDT_REVIEWER_MAX_TURNS", 16),
         env: process.env,
         events,
@@ -166,8 +207,22 @@ export async function executeRun(
       if (!workspace || !(await hasUnpublishedChanges(workspace.path, workspace.baseSha))) {
         return false;
       }
-      const parent = await keepWorkspace(workspace.path, `${reason}: ${message}`).catch(() => null);
-      kept = parent !== null;
+      // The intent to keep is what protects the work. A keep file that could not be
+      // written (read-only parent, full disk) must not hand the worktree to cleanup;
+      // the sweep may still remove it later, which the event says.
+      let unmarked: string | null = null;
+      await keepWorkspace(workspace.path, `${reason}: ${message}`).catch((error: unknown) => {
+        unmarked = describe(error);
+      });
+      kept = true;
+      if (unmarked) {
+        events.push({
+          eventType: "error",
+          payload: {
+            message: `the worktree ${workspace.path} is kept, but its keep file could not be written (${unmarked}); the sweep may remove it after an hour`,
+          },
+        });
+      }
       return kept;
     };
     if (result.status !== "succeeded") {
@@ -225,7 +280,34 @@ export async function executeRun(
           "The agent session ended without a change to the repository, so there is no candidate to review.",
         );
       }
-      const token = await fetchInstallationToken(runnerToken);
+      // The runner's own configuration never becomes part of a candidate.
+      const overlay = await overlayFilesInDiff(workspace.path, workspace.baseSha);
+      if (overlay.length > 0) {
+        throw new PublishError(
+          "overlay_committed",
+          `The agent committed runner configuration (${overlay.slice(0, 5).join(", ")}${overlay.length > 5 ? ", …" : ""}); the candidate is not published as it is.`,
+        );
+      }
+      let installationToken: string | undefined;
+      if (publishMode() === "app") {
+        const minted = await fetchInstallationToken(runnerToken);
+        if ("error" in minted) {
+          throw new PublishError(
+            "installation_token_refused",
+            `The control plane did not issue an installation token for this run (${minted.error}); nothing was published.`,
+          );
+        }
+        installationToken = minted.token;
+      } else {
+        events.push({
+          eventType: "publish.mode",
+          payload: {
+            mode: "gh",
+            message:
+              "MDT_PUBLISH_MODE=gh: the candidate is published with the gh and git credentials of the runner's user",
+          },
+        });
+      }
       const pr = await pushBranchAndOpenDraftPr({
         repoRoot: workspace.path,
         branch: workspace.branch,
@@ -234,7 +316,7 @@ export async function executeRun(
         issueNumber: assignment.hostId,
         title: assignment.title,
         body: assignment.body,
-        installationToken: token ?? undefined,
+        installationToken,
       });
       headSha = pr.headSha;
       return {

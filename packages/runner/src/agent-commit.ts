@@ -8,6 +8,22 @@ const execFileAsync = promisify(execFile);
  * anyone or still uncommitted. Runner configuration (`.claude`, `.mcp.json`, `.codex`,
  * `.agents`) is not work.
  */
+/**
+ * Runner configuration that was committed on top of the starting commit. It is overlaid
+ * into the worktree for the session and excluded from the runner's own commit; an agent
+ * that staged it itself produced a candidate that must not be published as it is.
+ */
+const OVERLAY_PATHS = [".claude/", ".mcp.json", ".codex/", ".agents/"];
+export async function overlayFilesInDiff(worktreePath: string, baseSha: string): Promise<string[]> {
+  const { stdout } = await execFileAsync("git", ["diff", "--name-only", `${baseSha}..HEAD`], {
+    cwd: worktreePath,
+  });
+  return stdout
+    .split("\n")
+    .filter((path) =>
+      OVERLAY_PATHS.some((overlay) => path === overlay || path.startsWith(overlay)),
+    );
+}
 export async function hasUnpublishedChanges(
   worktreePath: string,
   baseSha: string,

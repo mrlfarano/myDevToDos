@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -24,14 +24,21 @@ export type Workspace = {
   baseSha: string;
 };
 
-type Owner = { pid: number; runId: string | null; startedAt: string };
+type Owner = {
+  pid: number;
+  runId: string | null;
+  startedAt: string;
+  /** The repository the worktree belongs to: only that repository's runner sweeps it. */
+  repoRoot?: string;
+};
 
-async function writeOwner(parent: string, runId: string | null): Promise<void> {
+async function writeOwner(parent: string, runId: string | null, repoRoot: string): Promise<void> {
   // The worktree name is written for a person reading the file; the sweep never reads it.
   const owner: Owner & { worktree: string } = {
     pid: process.pid,
     runId,
     startedAt: new Date().toISOString(),
+    repoRoot,
     worktree: WORKTREE_DIR,
   };
   await writeFile(join(parent, OWNER_FILE), JSON.stringify(owner), "utf8");
@@ -59,7 +66,7 @@ export async function createRunWorkspace(
     await execFileAsync("git", ["worktree", "add", "-B", branch, worktreePath, "HEAD"], {
       cwd: repoRoot,
     });
-    await writeOwner(parent, runId);
+    await writeOwner(parent, runId, repoRoot);
   } catch (error) {
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
@@ -85,7 +92,7 @@ export async function createDetachedWorktree(
     await execFileAsync("git", ["worktree", "add", "--detach", worktreePath, sha], {
       cwd: repoRoot,
     });
-    await writeOwner(parent, runId);
+    await writeOwner(parent, runId, repoRoot);
   } catch (error) {
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
@@ -139,7 +146,12 @@ async function readOwner(parent: string): Promise<Owner | null> {
       Record<string, unknown>;
     // Only the runner's own fields are read back; a path in the file is ignored.
     return typeof parsed.pid === "number"
-      ? { pid: parsed.pid, runId: parsed.runId ?? null, startedAt: parsed.startedAt ?? "" }
+      ? {
+          pid: parsed.pid,
+          runId: parsed.runId ?? null,
+          startedAt: parsed.startedAt ?? "",
+          repoRoot: typeof parsed.repoRoot === "string" ? parsed.repoRoot : undefined,
+        }
       : null;
   } catch {
     return null;
@@ -166,11 +178,15 @@ export async function sweepStaleWorkspaces(
 ): Promise<string[]> {
   const entries = await readdir(tmpdir()).catch(() => [] as string[]);
   const removed: string[] = [];
+  // The temporary directory is shared by every repository on this machine: a workspace
+  // belongs to the repository named in its owner file and nothing else is touched.
+  const root = await realpath(repoRoot).catch(() => repoRoot);
   for (const name of entries) {
     if (!OWNED_PARENT_PATTERN.test(name)) continue;
     const parent = join(tmpdir(), name);
     const owner = await readOwner(parent);
-    if (!owner) continue;
+    // No owner file, or one written before the repository was recorded: not ours.
+    if (!owner || owner.repoRoot !== root) continue;
     // Only the fixed worktree inside a directory the runner created is a candidate.
     // Nothing read from the owner file names a path.
     const path = join(parent, WORKTREE_DIR);
@@ -182,18 +198,11 @@ export async function sweepStaleWorkspaces(
     await execFileAsync("git", ["worktree", "remove", "--force", path], {
       cwd: repoRoot,
     }).catch(() => undefined);
-    // Git refused a worktree it still lists: the directory stays for a person to look at.
-    if ((await exists(path)) && (await worktreeRegistered(repoRoot, path))) continue;
-    await rm(path, { recursive: true, force: true }).catch(() => undefined);
+    // Git refused, or the directory is not this repository's worktree: it stays for a
+    // person to look at. The runner never deletes a worktree directory itself.
+    if (await exists(path)) continue;
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     removed.push(path);
   }
   return removed;
-}
-
-async function worktreeRegistered(repoRoot: string, path: string): Promise<boolean> {
-  const { stdout } = await execFileAsync("git", ["worktree", "list", "--porcelain"], {
-    cwd: repoRoot,
-  }).catch(() => ({ stdout: "" }));
-  return stdout.split("\n").some((line) => line.replace(/^worktree /, "") === path);
 }

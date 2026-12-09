@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { RunAssignment } from "@mydevtodos/core";
 import type { HealthStatus } from "@mydevtodos/protocol";
-import { executeRun } from "./execute-run.js";
+import { assertPublishMode, executeRun } from "./execute-run.js";
 import { sweepStaleWorkspaces } from "./workspace.js";
 
 const VERSION = "0.0.0";
@@ -19,26 +19,39 @@ const RUNNER_NAME = process.env.MDT_RUNNER_NAME ?? "local-runner";
 /** Stable across restarts when set: the runner resumes its registered identity. */
 const RUNNER_TOKEN = process.env.MDT_RUNNER_TOKEN ?? randomUUID();
 const RUNNER_ROLE = process.env.MDT_RUNNER_ROLE ?? "implementer";
-// Reviewer runners register with their own secret: a reviewer verdict opens the Verify gate.
-// An implementer gets the development default only when the control plane was told to
-// accept open registration; otherwise the secret must come from the environment.
+// Reviewer runners register with their own secret: a reviewer verdict opens the Verify
+// gate. An implementer runner registers with a secret of its own when one is set
+// (MDT_IMPLEMENTER_SETUP_TOKEN); the operator token (MDT_RUNNER_SETUP_TOKEN) also opens
+// the operator routes, so a runner host should not hold it. The development default is
+// used only when the control plane was told to accept open registration.
+const IMPLEMENTER_SETUP_TOKEN =
+  process.env.MDT_IMPLEMENTER_SETUP_TOKEN ??
+  process.env.MDT_RUNNER_SETUP_TOKEN ??
+  (process.env.MDT_DEV_OPEN_REGISTRATION === "1" ? "dev-setup-token" : "");
 const SETUP_TOKEN =
   RUNNER_ROLE === "reviewer"
     ? (process.env.MDT_REVIEWER_SETUP_TOKEN ?? "")
-    : (process.env.MDT_RUNNER_SETUP_TOKEN ??
-      (process.env.MDT_DEV_OPEN_REGISTRATION === "1" ? "dev-setup-token" : ""));
+    : IMPLEMENTER_SETUP_TOKEN;
 const SETUP_TOKEN_NAME =
-  RUNNER_ROLE === "reviewer" ? "MDT_REVIEWER_SETUP_TOKEN" : "MDT_RUNNER_SETUP_TOKEN";
+  RUNNER_ROLE === "reviewer"
+    ? "MDT_REVIEWER_SETUP_TOKEN"
+    : process.env.MDT_IMPLEMENTER_SETUP_TOKEN
+      ? "MDT_IMPLEMENTER_SETUP_TOKEN"
+      : "MDT_RUNNER_SETUP_TOKEN";
 const STUB_RUNS = process.env.MDT_RUNNER_STUB === "1";
 /**
  * Every run result is written here before its first delivery attempt. A result the
  * control plane has not taken yet stays in the directory and is delivered again on the
  * next tick, before the runner takes new work. The directory belongs to one runner
- * identity: runners sharing a machine never deliver each other's results.
+ * identity at one control plane: runners sharing a machine, or one name against two
+ * control planes, never deliver each other's results.
  */
 const OUTBOX_DIR = join(
   process.env.MDT_RUNNER_OUTBOX ?? join(tmpdir(), "mydevtodos-runner-outbox"),
-  RUNNER_NAME.replace(/[^A-Za-z0-9_.-]+/g, "-") || "runner",
+  `${RUNNER_NAME.replace(/[^A-Za-z0-9_.-]+/g, "-") || "runner"}-${createHash("sha256")
+    .update(CONTROL_PLANE_URL)
+    .digest("hex")
+    .slice(0, 12)}`,
 );
 /** Results the control plane refused for good, kept as the record of that work. */
 const REFUSED_DIR = join(OUTBOX_DIR, "refused");
@@ -174,20 +187,22 @@ async function postRunResult(
 }
 
 /**
- * An accepted result leaves the outbox. A refused one moves to `refused/`: the control
- * plane will not take it again, and deleting it would erase the only record of the work.
+ * An accepted result leaves the outbox. Anything else moves to `refused/`: a refusal
+ * the control plane will repeat, or the answer that the run is already finished (HTTP
+ * 409), which says nothing about whether it holds THIS result. Deleting either would
+ * erase the only record of the work.
  */
 async function settleDelivered(file: string, runId: string, delivery: Delivery): Promise<void> {
-  if (delivery.status === 200 || delivery.status === 409) {
+  if (delivery.status === 200) {
     await rm(file, { force: true });
-    console.log(`delivered a stored result for run ${runId} (HTTP ${delivery.status})`);
+    console.log(`delivered a stored result for run ${runId}`);
     return;
   }
   await mkdir(REFUSED_DIR, { recursive: true, mode: 0o700 });
   const kept = join(REFUSED_DIR, basename(file));
   await rename(file, kept).catch(() => undefined);
   console.warn(
-    `run complete for ${runId} was refused (HTTP ${delivery.status}); the result is kept at ${kept}`,
+    `run complete for ${runId} was not taken (HTTP ${delivery.status}); the result is kept at ${kept}`,
   );
 }
 
@@ -195,7 +210,11 @@ async function saveToOutbox(runId: string, body: Record<string, unknown>): Promi
   try {
     await mkdir(OUTBOX_DIR, { recursive: true, mode: 0o700 });
     const file = join(OUTBOX_DIR, `${Date.now()}-${runId}.json`);
-    await writeFile(file, JSON.stringify({ runId, body }), { mode: 0o600 });
+    // Written under a temporary name and renamed into place: a crash never leaves a
+    // half-written entry that a later replay would read as the result of a run.
+    const partial = `${file}.${process.pid}.tmp`;
+    await writeFile(partial, JSON.stringify({ runId, body }), { mode: 0o600 });
+    await rename(partial, file);
     return file;
   } catch (error) {
     console.error(`could not write the outbox: ${describe(error)}`);
@@ -262,18 +281,45 @@ async function deliverResult(
   token: string,
   body: Record<string, unknown>,
 ): Promise<void> {
+  const fitted = fitResultBody(body);
+  if (fitted !== body) {
+    console.warn(
+      `run ${runId}: the result was longer than ${MAX_RESULT_BYTES} bytes; ${String(fitted.eventsDropped)} of its oldest events were left out`,
+    );
+  }
+  body = fitted;
   const file = await saveToOutbox(runId, body);
   const delivery = await postRunResult(runId, token, body);
   if (delivery.final) {
     if (file) await settleDelivered(file, runId, delivery).catch(() => undefined);
-    if (!file && delivery.status !== 200 && delivery.status !== 409) {
-      console.warn(`run complete for ${runId} was refused (HTTP ${delivery.status})`);
+    if (!file && delivery.status !== 200) {
+      console.warn(
+        `run complete for ${runId} was not taken (HTTP ${delivery.status}) and could not be written to the outbox`,
+      );
     }
     return;
   }
   console.error(
     `run complete for ${runId} not accepted (HTTP ${delivery.status}); the result stays in the outbox for redelivery${file ? `: ${file}` : ""}`,
   );
+}
+
+/** The control plane takes at most 32 MiB per result; a longer transcript is trimmed from its oldest events. */
+const MAX_RESULT_BYTES = 30 * 1024 * 1024;
+/** Fits a run result under the limit by dropping its oldest events, and says how many. */
+export function fitResultBody(body: Record<string, unknown>): Record<string, unknown> {
+  const events = Array.isArray(body.events) ? (body.events as unknown[]) : null;
+  if (!events) return body;
+  let dropped = 0;
+  let fitted = body;
+  while (
+    Buffer.byteLength(JSON.stringify(fitted)) > MAX_RESULT_BYTES &&
+    events.length - dropped > 1
+  ) {
+    dropped = Math.min(events.length - 1, dropped + Math.max(1, Math.ceil(events.length / 8)));
+    fitted = { ...body, events: events.slice(dropped), eventsDropped: dropped };
+  }
+  return fitted;
 }
 
 async function runAssignment(assignment: RunAssignment, token: string): Promise<void> {
@@ -394,6 +440,12 @@ export function startRunnerHealthServer() {
 async function main() {
   startRunnerHealthServer();
   if (!STUB_RUNS) {
+    const mode = assertPublishMode();
+    if (mode === "gh") {
+      console.warn(
+        "MDT_PUBLISH_MODE=gh: candidates are published with the gh and git credentials of this user",
+      );
+    }
     const repoRoot = process.env.MDT_REPO_ROOT ?? process.cwd();
     const swept = await sweepStaleWorkspaces(repoRoot).catch(() => [] as string[]);
     if (swept.length > 0) console.log(`removed ${swept.length} stale run workspace(s)`);

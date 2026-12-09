@@ -83,6 +83,14 @@ export async function pushBranchAndOpenDraftPr(params: {
     return { url: pr.url, number: pr.number, headSha: sha, base };
   }
 
+  // No installation token means the operator chose MDT_PUBLISH_MODE=gh on this runner:
+  // the signed-in gh and the git credentials of the runner's user publish the candidate.
+  // It is never the fallback for a token the control plane did not issue.
+  if (process.env.MDT_PUBLISH_MODE !== "gh") {
+    throw new Error(
+      "no installation token for publishing and MDT_PUBLISH_MODE is not gh: nothing was published with other credentials",
+    );
+  }
   await execFileAsync("git", [...NO_HOOKS, "push", "-u", "origin", params.branch], {
     cwd: params.repoRoot,
     env: gitAuthEnv(),

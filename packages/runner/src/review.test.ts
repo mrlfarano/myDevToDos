@@ -1,10 +1,10 @@
 import { execFile, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { commitAgentChanges } from "./agent-commit.js";
+import { commitAgentChanges, overlayFilesInDiff } from "./agent-commit.js";
 import { buildAgentEnv } from "./execute-run.js";
 import { gitAuthEnv, prBaseBranch } from "./github-publish.js";
 import { buildReviewPrompt, parseVerdict } from "./review-prompt.js";
@@ -189,33 +189,51 @@ describe("stale workspace sweep", () => {
     const keptParent = dirname(kept.path);
     const dead = spawnSync(process.execPath, ["-e", ""]).pid as number;
     const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    await writeFile(
-      join(oldParent, "owner.json"),
-      JSON.stringify({ pid: dead, runId: "run-11111111", startedAt: "", worktree: "repo" }),
-    );
-    await utimes(oldParent, hourAgo, hourAgo);
-    await writeFile(
-      join(keptParent, "owner.json"),
-      JSON.stringify({ pid: dead, runId: "run-33333333", startedAt: "", worktree: "repo" }),
-    );
-    await utimes(keptParent, hourAgo, hourAgo);
+    // The owner died some time ago; the files keep every other field the runner wrote.
+    const die = async (parent: string) => {
+      const owner = JSON.parse(await readFile(join(parent, "owner.json"), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      await writeFile(join(parent, "owner.json"), JSON.stringify({ ...owner, pid: dead }));
+      await utimes(parent, hourAgo, hourAgo);
+      return owner;
+    };
+    await die(oldParent);
+    const owner = await die(keptParent);
+    expect(owner.repoRoot).toBe(repo);
     await writeFile(join(keptParent, "keep"), "publish_failed\n");
     // A directory with the runner's prefix but no owner file is not ours to delete.
     const foreign = await mkdtemp(join(tmpdir(), "mdt-worktree-"));
     await utimes(foreign, hourAgo, hourAgo);
+    // A stale workspace of another repository shares the temporary directory: the sweep
+    // of this repository leaves it to that repository's runner, and git here refuses it.
+    const otherRepo = await makeRepo();
+    roots.push(otherRepo);
+    const other = await createRunWorkspace(otherRepo, "run-44444444", "github:4");
+    await die(dirname(other.path));
+    // A workspace whose owner file predates the repository field is left alone too.
+    const unattributed = await createRunWorkspace(repo, "run-55555555", "github:5");
+    await writeFile(
+      join(dirname(unattributed.path), "owner.json"),
+      JSON.stringify({ pid: dead, runId: "run-55555555", startedAt: "" }),
+    );
+    await utimes(dirname(unattributed.path), hourAgo, hourAgo);
 
     const removed = await sweepStaleWorkspaces(repo, 60 * 60 * 1000);
-    // Other leftovers of this machine may go too; what matters is what stays.
-    expect(removed).toContain(old.path);
-    for (const path of [fresh.path, kept.path, foreign]) expect(removed).not.toContain(path);
+    expect(removed).toEqual([old.path]);
+    for (const path of [fresh.path, kept.path, foreign, other.path, unattributed.path]) {
+      expect(removed).not.toContain(path);
+    }
     await expect(stat(old.path)).rejects.toThrow();
     await expect(stat(oldParent)).rejects.toThrow();
-    expect((await stat(fresh.path)).isDirectory()).toBe(true);
-    expect((await stat(kept.path)).isDirectory()).toBe(true);
-    expect((await stat(foreign)).isDirectory()).toBe(true);
+    for (const path of [fresh.path, kept.path, foreign, other.path, unattributed.path]) {
+      expect((await stat(path)).isDirectory()).toBe(true);
+    }
     const listed = await execFileAsync("git", ["worktree", "list"], { cwd: repo });
     expect(listed.stdout).toContain(fresh.path);
     expect(listed.stdout).toContain(kept.path);
+    expect(listed.stdout).toContain(unattributed.path);
     expect(listed.stdout).not.toContain(old.path);
     await rm(foreign, { recursive: true, force: true });
   });
@@ -257,6 +275,31 @@ describe("candidate commit", () => {
     const again = await commitAgentChanges(workspace.path, "Work item #4: add the answer");
     expect(again.committed).toBe(false);
     expect(again.headSha).toBe(outcome.headSha);
+  });
+
+  it("names runner configuration that ended up in the committed candidate", async () => {
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-55555555", "github:5");
+    await writeFile(join(workspace.path, "feature.ts"), "export const answer = 42;\n");
+    await writeFile(join(workspace.path, ".mcp.json"), "{}");
+    await execFileAsync("git", ["add", "-A"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      [
+        "-c",
+        "user.name=agent",
+        "-c",
+        "user.email=agent@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "agent",
+      ],
+      { cwd: workspace.path },
+    );
+
+    expect(await overlayFilesInDiff(workspace.path, workspace.baseSha)).toEqual([".mcp.json"]);
+    expect(await overlayFilesInDiff(workspace.path, "HEAD")).toEqual([]);
   });
 
   it("counts work the agent committed itself as a candidate, compared to the starting commit", async () => {

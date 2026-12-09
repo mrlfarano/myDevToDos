@@ -6,8 +6,9 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-// The agent session is replaced: it writes one file when told to, and nothing otherwise.
-const session = vi.hoisted(() => ({ writes: false }));
+// The agent session is replaced: it writes one file when told to, commits runner
+// configuration as an agent might, or nothing at all.
+const session = vi.hoisted(() => ({ writes: false, commitsOverlay: false, keepFails: false }));
 vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@mydevtodos/adapters-claude")>();
   return {
@@ -15,6 +16,13 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
     runClaudeHeadless: async (options: { cwd: string }) => {
       if (session.writes) {
         await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
+      }
+      if (session.commitsOverlay) {
+        await writeFile(join(options.cwd, ".claude", "settings.json"), "{}");
+        const git = promisify(execFile);
+        const agent = ["-c", "user.name=agent", "-c", "user.email=agent@example.com"];
+        await git("git", [...agent, "add", "-A"], { cwd: options.cwd });
+        await git("git", [...agent, "commit", "-q", "-m", "agent"], { cwd: options.cwd });
       }
       return {
         events: [],
@@ -37,6 +45,10 @@ vi.mock("./workspace.js", async (importOriginal) => {
       removed.push(workspacePath);
       await actual.removeWorkspace(workspacePath, repoRoot, branch);
     },
+    keepWorkspace: async (workspacePath: string, reason: string) => {
+      if (session.keepFails) throw new Error("EACCES: permission denied, open 'keep'");
+      return actual.keepWorkspace(workspacePath, reason);
+    },
   };
 });
 
@@ -49,11 +61,18 @@ beforeEach(() => {
   process.env.MDT_CONTROL_PLANE_URL = "http://127.0.0.1:9";
   delete process.env.GITHUB_OWNER;
   delete process.env.GITHUB_REPO;
+  delete process.env.MDT_PUBLISH_MODE;
+  session.writes = false;
+  session.commitsOverlay = false;
+  session.keepFails = false;
 });
 
 afterEach(async () => {
   delete process.env.MDT_REPO_ROOT;
   delete process.env.MDT_CONTROL_PLANE_URL;
+  delete process.env.MDT_PUBLISH_MODE;
+  delete process.env.GITHUB_OWNER;
+  delete process.env.GITHUB_REPO;
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
@@ -115,4 +134,68 @@ it("removes the worktree when the agent produced nothing on top of its starting 
   expect(result.workspacePath).toBeNull();
   expect(removed).toHaveLength(1);
   expect(existsSync(removed[0] ?? "")).toBe(false);
+});
+
+it("does not publish a candidate that carries committed runner configuration", async () => {
+  session.writes = true;
+  session.commitsOverlay = true;
+  removed.length = 0;
+  process.env.MDT_REPO_ROOT = await makeRepo();
+  process.env.GITHUB_OWNER = "org";
+  process.env.GITHUB_REPO = "repo";
+
+  const result = await executeRun(assignment("run-83000000"), "runner-token");
+
+  expect(result.status).toBe("failed");
+  expect(result.blockedReason).toBe("overlay_committed");
+  expect(result.pullRequest).toBeUndefined();
+  expect(result.workspacePath).not.toBeNull();
+  expect(existsSync(join(dirname(result.workspacePath ?? ""), "keep"))).toBe(true);
+  expect(removed).toEqual([]);
+  const error = result.events.find((event) => event.eventType === "error");
+  expect(error?.payload).toMatchObject({ reason: "overlay_committed", workspaceKept: true });
+});
+
+it("fails the run, and keeps the work, when the control plane issues no token", async () => {
+  session.writes = true;
+  removed.length = 0;
+  process.env.MDT_REPO_ROOT = await makeRepo();
+  process.env.GITHUB_OWNER = "org";
+  process.env.GITHUB_REPO = "repo";
+  // Nothing listens on port 9: the token request fails, and nothing else is tried.
+  process.env.MDT_CONTROL_PLANE_URL = "http://127.0.0.1:9";
+
+  const result = await executeRun(assignment("run-84000000"), "runner-token");
+
+  expect(result.status).toBe("failed");
+  expect(result.blockedReason).toBe("installation_token_refused");
+  expect(result.pullRequest).toBeUndefined();
+  expect(result.workspacePath).not.toBeNull();
+  expect(removed).toEqual([]);
+});
+
+it("keeps the worktree even when its keep file cannot be written", async () => {
+  session.writes = true;
+  session.keepFails = true;
+  removed.length = 0;
+  process.env.MDT_REPO_ROOT = await makeRepo();
+
+  const result = await executeRun(assignment("run-85000000"), "runner-token");
+
+  expect(result.status).toBe("failed");
+  expect(result.workspacePath).not.toBeNull();
+  // The intent to keep protects the work when the marker could not be written.
+  expect(removed).toEqual([]);
+  expect(existsSync(result.workspacePath ?? "")).toBe(true);
+  const errors = result.events.filter((event) => event.eventType === "error");
+  expect(errors.some((event) => (event.payload as { workspaceKept?: boolean }).workspaceKept)).toBe(
+    true,
+  );
+  expect(
+    errors.some((event) =>
+      String((event.payload as { message?: string }).message ?? "").includes(
+        "keep file could not be written",
+      ),
+    ),
+  ).toBe(true);
 });
