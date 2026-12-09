@@ -130,9 +130,19 @@ chmod 600 "$DEST/.env"
 set -a && source "$DEST/.env" && set +a
 LAUNCH_DIR="$HOME/Library/LaunchAgents"
 mkdir -p "$LAUNCH_DIR" "$DEST/logs"
+UID_="$(id -u)"
 for label in com.mydevtodos.control-plane com.mydevtodos.runner com.mydevtodos.funnel; do
-  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  launchctl bootout "gui/$UID_/$label" 2>/dev/null || true
 done
+# bootout returns before the service is gone; a bootstrap in that moment fails with
+# "Input/output error" and leaves the host without the service (seen Dec 9, 2026).
+wait_unloaded() {
+  for _ in $(seq 1 20); do
+    launchctl print "gui/$UID_/$1" >/dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+  echo "warning: $1 is still loaded after bootout" >&2
+}
 write_plist() {
   local label=$1
   local program=$2
@@ -158,9 +168,19 @@ write_plist() {
 </dict>
 </plist>
 PLIST
-  launchctl bootstrap "gui/$(id -u)" "$outfile"
-  launchctl enable "gui/$(id -u)/$label"
-  launchctl kickstart -k "gui/$(id -u)/$label"
+  wait_unloaded "$label"
+  loaded=0
+  for attempt in 1 2 3 4 5; do
+    if launchctl bootstrap "gui/$UID_" "$outfile" 2>/dev/null; then loaded=1; break; fi
+    echo "bootstrap of $label failed (attempt $attempt); retrying" >&2
+    sleep 2
+  done
+  if [ "$loaded" != "1" ]; then
+    echo "Deploy stopped: could not load $label. Start it by hand: launchctl bootstrap gui/$UID_ $outfile" >&2
+    exit 1
+  fi
+  launchctl enable "gui/$UID_/$label"
+  launchctl kickstart -k "gui/$UID_/$label"
 }
 write_plist com.mydevtodos.control-plane "node $DEST/packages/control-plane/dist/server.js"
 write_plist com.mydevtodos.runner "node $DEST/packages/runner/dist/runner.js" .env.runner
@@ -184,9 +204,19 @@ cat >"$FUNNEL_PLIST" <<FUNPLIST
 </dict>
 </plist>
 FUNPLIST
-launchctl bootstrap "gui/$(id -u)" "$FUNNEL_PLIST"
-launchctl enable "gui/$(id -u)/com.mydevtodos.funnel"
-launchctl kickstart "gui/$(id -u)/com.mydevtodos.funnel" 2>/dev/null || true
+wait_unloaded com.mydevtodos.funnel
+funnel_loaded=0
+for attempt in 1 2 3 4 5; do
+  if launchctl bootstrap "gui/$UID_" "$FUNNEL_PLIST" 2>/dev/null; then funnel_loaded=1; break; fi
+  sleep 2
+done
+if [ "$funnel_loaded" = "1" ]; then
+  launchctl enable "gui/$UID_/com.mydevtodos.funnel"
+  launchctl kickstart "gui/$UID_/com.mydevtodos.funnel" 2>/dev/null || true
+else
+  # Tailscale keeps serving a Funnel that was started before; only the refresh is missing.
+  echo "warning: could not load com.mydevtodos.funnel; run scripts/hammer/tailscale-funnel.sh on the host" >&2
+fi
 sleep 3
 CP_PORT="${PORT:-9080}"
 RN_PORT="${RUNNER_PORT:-9081}"
