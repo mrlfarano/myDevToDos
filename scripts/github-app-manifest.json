@@ -1,0 +1,20 @@
+{
+  "name": "myDevToDos",
+  "url": "https://github.com/mrlfarano/myDevToDos",
+  "hook_attributes": {
+    "url": "https://hammer-1.tailf3701e.ts.net/github/webhooks",
+    "active": false
+  },
+  "redirect_url": "https://hammer-1.tailf3701e.ts.net/github/app/callback",
+  "callback_urls": ["https://hammer-1.tailf3701e.ts.net/github/app/callback"],
+  "setup_url": "https://hammer-1.tailf3701e.ts.net/github/app/callback",
+  "public": false,
+  "default_permissions": {
+    "contents": "write",
+    "pull_requests": "write",
+    "checks": "write",
+    "issues": "read",
+    "metadata": "read"
+  },
+  "default_events": ["pull_request", "check_run", "check_suite"]
+}

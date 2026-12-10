@@ -1,0 +1,53 @@
+services:
+  control-plane:
+    build:
+      context: .
+      dockerfile: docker/control-plane.Dockerfile
+    # Loopback only: the board is public to whoever reaches it, operator routes take
+    # the token. Publish other interfaces deliberately (docker-compose.override.yml).
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SQLITE_PATH: /data/mydevtodos.sqlite
+      STATIC_ROOT: /app/packages/web/dist
+      # Two secrets, no defaults (Compose refuses to start without them; generate each
+      # with `openssl rand -hex 16`). The operator token authorizes operator routes and
+      # stays in this service. The implementer token only lets an implementer runner
+      # register; it is the one the runner service receives.
+      MDT_RUNNER_SETUP_TOKEN: ${MDT_RUNNER_SETUP_TOKEN:?set MDT_RUNNER_SETUP_TOKEN (openssl rand -hex 16) in the environment or an .env file}
+      MDT_IMPLEMENTER_SETUP_TOKEN: ${MDT_IMPLEMENTER_SETUP_TOKEN:?set MDT_IMPLEMENTER_SETUP_TOKEN (openssl rand -hex 16) in the environment or an .env file}
+    volumes:
+      - mdt-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  runner:
+    build:
+      context: .
+      dockerfile: docker/runner.Dockerfile
+    ports:
+      - "127.0.0.1:8081:8081"
+    environment:
+      MDT_CONTROL_PLANE_URL: http://control-plane:8080
+      RUNNER_PORT: "8081"
+      MDT_RUNNER_NAME: compose-runner
+      MDT_IMPLEMENTER_SETUP_TOKEN: ${MDT_IMPLEMENTER_SETUP_TOKEN:?set MDT_IMPLEMENTER_SETUP_TOKEN (openssl rand -hex 16) in the environment or an .env file}
+      # The image ships no agent runtime. Stub mode completes runs without one, so the
+      # stack can be checked end to end; unset it and mount a runtime for real runs.
+      MDT_RUNNER_STUB: ${MDT_RUNNER_STUB:-1}
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/health').then(r=>r.json()).then(b=>process.exit(b.status==='ok'?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  mdt-data:

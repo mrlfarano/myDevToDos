@@ -1,0 +1,23 @@
+{
+  "name": "@mydevtodos/runner",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/runner.ts",
+    "start": "node dist/runner.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@mydevtodos/adapters-claude": "0.0.0",
+    "@mydevtodos/core": "0.0.0",
+    "@mydevtodos/protocol": "0.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.1",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

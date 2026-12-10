@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Reading the repository and its check runs is all this workflow needs.
+permissions:
+  contents: read
+  checks: read
+
+# Actions are pinned to the commit of the release named in the comment. A tag can
+# be moved; a commit cannot. Dependabot (.github/dependabot.yml) proposes updates.
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Gate flow smoke (T1.15/T1.16)
+        run: npm run smoke:gate
+
+      - name: GitHub check-runs smoke (T1.8, PR heads only)
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run smoke:github-checks ${{ github.event.pull_request.head.sha }}
+
+      - name: Licence check
+        run: npm run check:licenses
+
+      - name: DCO sign-off
+        # Dependabot's commits are signed by GitHub; the workflow actor says whether a
+        # pull request is Dependabot's (an author name in the commit text does not).
+        if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/check-dco.mjs
+
+  images:
+    name: Container images and Compose smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # Compose has no default for either secret; `up`, `config` and `down` all need
+      # them, so they are set for the whole job. These values live as long as the job.
+      MDT_RUNNER_SETUP_TOKEN: ci-operator-${{ github.run_id }}-${{ github.run_attempt }}
+      MDT_IMPLEMENTER_SETUP_TOKEN: ci-implementer-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Build both images
+        run: |
+          docker build -f docker/control-plane.Dockerfile -t mydevtodos/control-plane:ci .
+          docker build -f docker/runner.Dockerfile -t mydevtodos/runner:ci .
+      - name: Check which service receives which secret
+        run: |
+          # The resolved Compose file, not its text: the runner's environment must hold
+          # the implementer secret and nothing of the operator's.
+          docker compose config --format json > "$RUNNER_TEMP/compose.json"
+          runner_env="$(jq -c '.services.runner.environment' "$RUNNER_TEMP/compose.json")"
+          plane_env="$(jq -c '.services["control-plane"].environment' "$RUNNER_TEMP/compose.json")"
+          echo "runner environment keys: $(echo "$runner_env" | jq -r 'keys | join(", ")')"
+          echo "control-plane environment keys: $(echo "$plane_env" | jq -r 'keys | join(", ")')"
+          echo "$runner_env" | jq -e --arg token "$MDT_IMPLEMENTER_SETUP_TOKEN" '.MDT_IMPLEMENTER_SETUP_TOKEN == $token' >/dev/null
+          echo "$runner_env" | jq -e 'has("MDT_RUNNER_SETUP_TOKEN") | not' >/dev/null
+          echo "$runner_env" | jq -e --arg token "$MDT_RUNNER_SETUP_TOKEN" 'tostring | contains($token) | not' >/dev/null
+          echo "$plane_env" | jq -e --arg operator "$MDT_RUNNER_SETUP_TOKEN" --arg implementer "$MDT_IMPLEMENTER_SETUP_TOKEN" '.MDT_RUNNER_SETUP_TOKEN == $operator and .MDT_IMPLEMENTER_SETUP_TOKEN == $implementer' >/dev/null
+      - name: Start the stack, read both health endpoints, and run one claim
+        run: |
+          docker compose up -d --wait
+          curl -fsS http://127.0.0.1:8080/health
+          curl -fsS http://127.0.0.1:8081/health
+          token="$MDT_RUNNER_SETUP_TOKEN"
+          curl -fsS -H "authorization: Bearer $token" http://127.0.0.1:8080/api/v1/runners | grep -q compose-runner
+          # The stub runner registers, claims the queued Build run and completes it:
+          # registration alone would not show that a claim goes through.
+          curl -fsS -X POST http://127.0.0.1:8080/api/v1/integrations/github/issues \
+            -H "authorization: Bearer $token" -H 'content-type: application/json' \
+            -d '{"host":"github","hostId":"smoke-compose","title":"Compose claim smoke","body":"Criteria","labels":["agent:delegate","stage:build"]}' >/dev/null
+          status=none
+          for _ in $(seq 1 30); do
+            status="$(curl -fsS http://127.0.0.1:8080/api/v1/runs \
+              | jq -r '[.runs[] | select(.workItemId == "github:smoke-compose") | .status] | first // "none"')"
+            [ "$status" = "succeeded" ] && break
+            sleep 2
+          done
+          test "$status" = "succeeded" || {
+            echo "the stub runner did not complete the queued run (status: $status)" >&2
+            exit 1
+          }
+          curl -fsS -X POST http://127.0.0.1:8080/api/v1/work-items/github:smoke-compose/archive \
+            -H "authorization: Bearer $token" >/dev/null
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

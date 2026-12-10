@@ -1,0 +1,32 @@
+{
+  "name": "mydevtodos",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Self-hosted evidence-gated coding-agent workflows",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace @mydevtodos/protocol && npm run build --workspace @mydevtodos/storage && npm run build --workspace @mydevtodos/pipeline && npm run build --workspace @mydevtodos/adapters-claude && npm run build --workspace @mydevtodos/core && npm run build --workspace @mydevtodos/web && npm run build --workspace @mydevtodos/control-plane && npm run build --workspace @mydevtodos/runner && npm run build --workspace @mydevtodos/cli",
+    "dev": "concurrently -k -n control-plane,runner -c blue,green \"npm run dev -w @mydevtodos/control-plane\" \"tsx scripts/dev-runner.mjs\"",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "npm run test --workspaces --if-present",
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "smoke:gate": "node scripts/gate-flow-smoke.mjs",
+    "smoke:github-checks": "node scripts/github-check-runs-smoke.mjs",
+    "smoke:github-app": "node scripts/check-github-app-smoke.mjs",
+    "verify:ph1": "npm run smoke:gate && npm run smoke:github-checks",
+    "verify:ph1:live": "bash scripts/verify-ph1-live.sh"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.3.8",
+    "concurrently": "^9.2.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

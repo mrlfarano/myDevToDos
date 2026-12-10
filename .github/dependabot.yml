@@ -1,0 +1,24 @@
+# Proposes updates for the npm dependencies and for the GitHub Actions that the
+# workflows pin by commit. Dependabot's commits are exempt from the sign-off
+# check (scripts/check-dco.mjs); every other check runs on its pull requests.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "deps"
+    groups:
+      npm:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions:
+        patterns: ["*"]

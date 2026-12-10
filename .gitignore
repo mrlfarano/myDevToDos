@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+data/
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+!.env.example
+coverage/
+.turbo/
+# GitHub App registration output (private key) and downloaded keys
+github-app.env
+*.pem
