@@ -3,6 +3,7 @@ import { type RunAssignment, redactSecrets } from "@mydevtodos/core";
 import {
   commitAgentChanges,
   filesOutsideTheTree,
+  forDisplay,
   hasUnpublishedChanges,
   leftovers,
   overlayFilesInDiff,
@@ -207,8 +208,12 @@ export async function executeRun(
     }
     return kept;
   };
+  // Names for the record are read as a person reads them (UTF-8); the comparison
+  // that decided to keep the tree ran on bytes.
   const filesOf = async (path: string): Promise<string[]> =>
-    filesOutsideTheTree(path).catch(() => ["?"]);
+    filesOutsideTheTree(path)
+      .then((files) => files.map(forDisplay))
+      .catch(() => ["?"]);
   // The run ended without deciding what to do with the work (an exception left the
   // path above): the worktree stays when it holds unpublished work, and also when
   // that cannot be established.

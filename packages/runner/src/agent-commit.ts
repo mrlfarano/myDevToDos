@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { realpath as realpathCallback } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -49,6 +49,38 @@ const REGENERABLE_IGNORED = ["node_modules/", "dist/", "coverage/"];
  * build regenerates. Read as NUL-delimited records, so that a path is a path whatever
  * it contains (a file named `notes -> dist/x` is not build output under `dist/`).
  */
+/**
+ * Paths as git and the filesystem hold them: bytes. Inside this module a path is a
+ * string with one character per byte (`latin1`), which maps every byte to itself and
+ * back, so that a name which is not UTF-8 (a raw 0xFF, a lone byte where a sequence was
+ * expected) is never confused with another name on its way to `check-ignore`, to
+ * `realpath` or through a directory listing. ASCII names read as themselves.
+ */
+const toBytes = (path: string): Buffer => Buffer.from(path, "latin1");
+const fromBytes = (bytes: Buffer): string => bytes.toString("latin1");
+/** A path for a message: its bytes read as UTF-8, as a person sees them. */
+export const forDisplay = (path: string): string => toBytes(path).toString("utf8");
+/** NUL-delimited records of a git answer, as bytes, without the closing empty one. */
+function records(bytes: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] === 0) {
+      out.push(bytes.subarray(start, i));
+      start = i + 1;
+    }
+  }
+  return out;
+}
+const BIG = 512 * 1024 * 1024;
+
+/**
+ * Files of the worktree that are not part of the committed tree: changed, added and
+ * untracked files, and ignored files other than what the runner installs and what a
+ * build regenerates. Read as NUL-delimited records of bytes, so that a path is a path
+ * whatever it contains (a file named `notes -> dist/x` is not build output under
+ * `dist/`, and a name holding a byte that is not UTF-8 is asked about as that byte).
+ */
 export async function filesOutsideTheTree(worktreePath: string): Promise<string[]> {
   const { stdout } = await execFileAsync(
     "git",
@@ -63,29 +95,29 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
       ".",
       ...RUNNER_INSTALLED.map((path) => `:(exclude)${path}`),
     ],
-    { cwd: worktreePath, maxBuffer: 16 * 1024 * 1024 },
+    { cwd: worktreePath, encoding: "buffer", maxBuffer: BIG },
   );
   const files: string[] = [];
-  const records = stdout.split("\0");
-  for (let i = 0; i < records.length; i += 1) {
-    const record = records[i];
+  const list = records(stdout);
+  for (let i = 0; i < list.length; i += 1) {
+    const record = list[i];
     if (record.length < 4) continue;
-    const status = record.slice(0, 2);
-    const path = record.slice(3);
-    if (!path) continue;
+    const status = record.subarray(0, 2).toString("latin1");
+    const path = record.subarray(3);
     // A rename or copy record carries the previous path in the record that follows.
     if (status.includes("R") || status.includes("C")) i += 1;
     // Build output is regenerable when a `.gitignore` of the repository ignores it; a
     // file under `dist/` that git tracks or reports as new is work like any other, and
-    // so is one that only the user's or the system's ignore file hides.
+    // so is one that only the user's or the system's ignore file hides. The path is
+    // asked about as git spelled it, in bytes.
     if (
       status === "!!" &&
-      REGENERABLE_IGNORED.some((prefix) => path.startsWith(prefix)) &&
+      REGENERABLE_IGNORED.some((prefix) => fromBytes(path).startsWith(prefix)) &&
       (await ignoredByRepositoryRule(worktreePath, path))
     ) {
       continue;
     }
-    files.push(path);
+    files.push(fromBytes(path));
   }
   return files;
 }
@@ -102,37 +134,48 @@ const EMBEDDED_SCAN_LIMIT = 200_000;
  * not inspected is not empty.
  */
 export async function embeddedRepositories(worktreePath: string): Promise<string[]> {
+  const root = Buffer.from(worktreePath);
+  const SLASH = Buffer.from("/");
+  const DOT_GIT = Buffer.from(".git");
+  const NODE_MODULES = Buffer.from("node_modules");
   const found: string[] = [];
   let seen = 0;
-  const walk = async (relative: string): Promise<void> => {
+  const walk = async (relative: Buffer | null): Promise<void> => {
     if (found.length >= 50) return;
-    const dir = relative ? join(worktreePath, relative) : worktreePath;
-    const entries = await readdir(dir, { withFileTypes: true });
+    const dir = relative === null ? root : Buffer.concat([root, SLASH, relative]);
+    // Names as the filesystem holds them: two directories whose names differ in one
+    // byte are two directories, not one visited twice.
+    const entries = await readdir(dir, { withFileTypes: true, encoding: "buffer" });
     for (const entry of entries) {
+      const name = entry.name as Buffer;
       seen += 1;
       if (seen > EMBEDDED_SCAN_LIMIT) throw new Error("too many entries to inspect");
-      if (relative === "" && entry.name === ".git") continue;
-      const path = relative ? `${relative}/${entry.name}` : entry.name;
-      if (entry.name === ".git") {
-        found.push(relative || ".");
+      if (relative === null && name.equals(DOT_GIT)) continue;
+      if (name.equals(DOT_GIT)) {
+        found.push(relative === null ? "." : fromBytes(relative));
         continue;
       }
       if (!entry.isDirectory()) continue;
-      if (entry.name === "node_modules") {
-        const regenerable = await ignoredByRepositoryRule(worktreePath, `${path}/`);
-        if (regenerable) continue;
+      const path = relative === null ? name : Buffer.concat([relative, SLASH, name]);
+      if (name.equals(NODE_MODULES)) {
+        if (await ignoredByRepositoryRule(worktreePath, Buffer.concat([path, SLASH]))) continue;
       }
       await walk(path);
     }
   };
-  await walk("");
+  await walk(null);
   const { stdout } = await execFileAsync("git", ["ls-files", "--stage", "-z"], {
     cwd: worktreePath,
+    encoding: "buffer",
+    maxBuffer: BIG,
   });
-  for (const record of stdout.split("\0")) {
-    if (!record.startsWith("160000 ")) continue;
-    const path = record.slice(record.indexOf("\t") + 1);
-    if (path && !found.includes(path)) found.push(path);
+  for (const record of records(stdout)) {
+    if (!record.subarray(0, 7).equals(Buffer.from("160000 "))) continue;
+    const tab = record.indexOf(9);
+    if (tab < 0) continue;
+    const path = record.subarray(tab + 1);
+    const spelled = fromBytes(path);
+    if (path.length > 0 && !found.includes(spelled)) found.push(spelled);
   }
   return found;
 }
@@ -144,25 +187,30 @@ export async function embeddedRepositories(worktreePath: string): Promise<string
  * user-wide file called `.gitignore` hides nothing the runner may delete). Anything
  * else, and any doubt: no.
  */
-async function ignoredByRepositoryRule(worktreePath: string, path: string): Promise<boolean> {
+async function ignoredByRepositoryRule(worktreePath: string, path: Buffer): Promise<boolean> {
   try {
     // The verbose protocol, NUL-delimited (git reads the paths from stdin): source,
     // line, pattern, path, each complete (a source whose name holds a colon is one
-    // field here, not three).
+    // field here, not three). The path goes in and is compared as bytes.
     const asked = execFileAsync("git", [...NO_HOOKS, "check-ignore", "-v", "-z", "--stdin"], {
       cwd: worktreePath,
+      encoding: "buffer",
+      maxBuffer: BIG,
     });
-    asked.child.stdin?.end(`${path}\0`);
+    asked.child.stdin?.end(Buffer.concat([path, Buffer.from([0])]));
     const { stdout } = await asked;
-    const fields = stdout.split("\0");
+    const fields = records(stdout);
+    if (fields.length < 4 || !fields[3].equals(path) || fields[0].length === 0) return false;
     const source = fields[0];
-    if (!source || fields.length < 4 || fields[3] !== path) return false;
     // The physical location decides, whatever the spelling (`..` segments, symlinks,
-    // a relative or absolute path): the rule must live inside the checkout. The path is
-    // handed to the filesystem as git spelled it, without resolving `..` first, so that
-    // `settings-dir/../.gitignore` follows the symlink before going up.
+    // a relative or absolute path): the rule must live inside the checkout. The source
+    // is handed to the filesystem as git spelled it, without resolving `..` first, so
+    // that `settings-dir/../.gitignore` follows the symlink before going up.
+    const absolute = isAbsolute(fromBytes(source));
     const [realSource, realRoot] = await Promise.all([
-      realpath(isAbsolute(source) ? source : `${worktreePath}${sep}${source}`),
+      realpath(
+        absolute ? source : Buffer.concat([Buffer.from(worktreePath), Buffer.from(sep), source]),
+      ),
       realpath(worktreePath),
     ]);
     return realSource.startsWith(`${realRoot}${sep}`) && /(^|\/)\.gitignore$/.test(realSource);
@@ -371,7 +419,7 @@ export async function leftovers(
   if (embedded === null) parts.push("embedded repositories that could not be listed");
   else if (embedded.length > 0) {
     parts.push(
-      `${embedded.length} embedded repositor${embedded.length === 1 ? "y" : "ies"} whose commits the outer repository does not hold (e.g. ${embedded[0]})`,
+      `${embedded.length} embedded repositor${embedded.length === 1 ? "y" : "ies"} whose commits the outer repository does not hold (e.g. ${forDisplay(embedded[0])})`,
     );
   }
   const beyond = async (range: string): Promise<{ count: number; read: boolean }> => {
@@ -425,31 +473,53 @@ async function preserveStagedDraft(
   // index (index → worktree). A path in both holds a staged version that is the only
   // named copy of itself. No name is handed back to git as a pathspec, so a name with a
   // colon, a tab, a non-ASCII letter or a byte that is not UTF-8 is compared exactly.
+  // The decision does not depend on names: `diff --quiet` answers whether the index
+  // differs from HEAD and whether the files on disk differ from the index (exit 1), and
+  // any other outcome is doubt. When both differ, restaging would overwrite a staged
+  // version, whatever git calls the change afterwards (a rename with edits is one path
+  // in the index and another one on disk).
+  const differs = async (args: string[]): Promise<boolean> => {
+    try {
+      await execFileAsync("git", [...NO_HOOKS, ...args, "--quiet"], { cwd: worktree });
+      return false;
+    } catch (error) {
+      if ((error as { code?: number }).code === 1) return true;
+      throw error;
+    }
+  };
   const names = async (args: string[]): Promise<string[]> => {
     const { stdout } = await execFileAsync("git", [...NO_HOOKS, ...args], {
       cwd: worktree,
       encoding: "buffer",
-      maxBuffer: 512 * 1024 * 1024,
+      maxBuffer: BIG,
     });
-    return stdout.toString("utf8").split("\0").filter(Boolean);
+    return records(stdout).map(fromBytes);
   };
   let staged: string[] = [];
   let changed: string[] = [];
+  let indexChanged = false;
+  let worktreeChanged = false;
   let uncertain = false;
   try {
-    [staged, changed] = await Promise.all([
-      names(["diff", "--cached", "--name-only", "-z"]),
-      names(["diff", "--name-only", "-z"]),
+    [indexChanged, worktreeChanged] = await Promise.all([
+      differs(["diff", "--cached"]),
+      differs(["diff"]),
     ]);
+    if (indexChanged && worktreeChanged) {
+      [staged, changed] = await Promise.all([
+        names(["diff", "--cached", "--name-only", "-z", "--no-renames"]),
+        names(["diff", "--name-only", "-z", "--no-renames"]),
+      ]);
+    }
   } catch {
     uncertain = true;
   }
+  if (!(indexChanged && worktreeChanged) && !uncertain) return null;
   const changedSet = new Set(changed);
   const distinct = staged.filter((path) => changedSet.has(path));
-  if (distinct.length === 0 && !uncertain) return null;
   if (!recovery) {
     throw new Error(
-      `the index holds staged versions that differ from the files on disk (${distinct.slice(0, 5).join(", ")}${uncertain ? "; some could not be compared" : ""}); nothing was restaged`,
+      `the index holds staged versions that differ from the files on disk (${distinct.slice(0, 5).map(forDisplay).join(", ")}${uncertain ? "; some could not be compared" : ""}); nothing was restaged`,
     );
   }
   const { stdout: tree } = await git(["write-tree"]);

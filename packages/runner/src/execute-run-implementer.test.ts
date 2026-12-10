@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -20,6 +20,7 @@ const session = vi.hoisted(() => ({
   branchBeyond: false,
   detachesAndCommits: false,
   stagesDraft: null as Buffer | null,
+  stagesDraftAndRenames: false,
   embedsRepo: false,
 }));
 // Publication itself is replaced: the runner's commit is pushed by a stand-in that
@@ -121,6 +122,17 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
         await writeFile(path, committed);
         await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
       }
+      if (session.stagesDraftAndRenames) {
+        // A draft staged under one name, then renamed on disk and edited again before
+        // the runner commits: git calls the staged file a rename (one path in the index,
+        // another one on disk). Restaging everything would overwrite the staged draft.
+        await writeFile(join(options.cwd, "a.txt"), "a draft, staged\n");
+        await git("git", ["add", "a.txt"], { cwd: options.cwd });
+        await rename(join(options.cwd, "a.txt"), join(options.cwd, "revised.md"));
+        await appendFile(join(options.cwd, "revised.md"), "and renamed, then edited\n");
+        await git("git", ["add", "-N", "revised.md"], { cwd: options.cwd });
+        await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
+      }
       if (session.embedsRepo) {
         // The agent started a project of its own inside the worktree: its commits
         // live in its object store, not in the outer repository's.
@@ -181,6 +193,7 @@ beforeEach(() => {
   session.branchBeyond = false;
   session.detachesAndCommits = false;
   session.stagesDraft = null;
+  session.stagesDraftAndRenames = false;
   session.embedsRepo = false;
   published.length = 0;
 });
@@ -377,6 +390,42 @@ it.each(draftNames)(
   },
 );
 
+it("keeps a staged draft that was renamed and edited before the commit, under a ref", async () => {
+  session.stagesDraftAndRenames = true;
+  removed.length = 0;
+  const repo = await makeRepo();
+  process.env.MDT_REPO_ROOT = repo;
+  process.env.GITHUB_OWNER = "org";
+  process.env.GITHUB_REPO = "repo";
+  const controlPlane = await controlPlaneWithToken();
+  process.env.MDT_CONTROL_PLANE_URL = `http://127.0.0.1:${controlPlane.port}`;
+  try {
+    const result = await executeRun(assignment("run-89000000"), "runner-token");
+
+    // The published candidate holds the final text; the staged draft is kept under the
+    // run's index ref, whatever git called the change afterwards.
+    expect(result.status).toBe("succeeded");
+    expect(published).toHaveLength(1);
+    const { stdout: revised } = await execFileAsync(
+      "git",
+      ["show", `${published[0]?.headSha ?? ""}:revised.md`],
+      { cwd: repo },
+    );
+    expect(revised).toContain("and renamed, then edited");
+    const { stdout: draft } = await execFileAsync(
+      "git",
+      ["show", "refs/mdt-recovery/run-89000000/index:a.txt"],
+      { cwd: repo },
+    );
+    expect(draft).toBe("a draft, staged\n");
+    const refs = result.events.find((event) => event.eventType === "recovery.refs");
+    expect((refs?.payload as { refs: string[] } | undefined)?.refs).toEqual([
+      "refs/mdt-recovery/run-89000000/index",
+    ]);
+  } finally {
+    controlPlane.close();
+  }
+});
 it("keeps the worktree, after publishing, while it holds a repository of its own", async () => {
   session.embedsRepo = true;
   removed.length = 0;

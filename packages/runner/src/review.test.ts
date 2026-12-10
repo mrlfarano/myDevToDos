@@ -1013,6 +1013,65 @@ describe("candidate commit", () => {
     }
   });
 
+  it("asks about a file whose name is not UTF-8 by its bytes, not by a look-alike", async () => {
+    // Read as UTF-8, a name holding a byte that is not part of a sequence turns into the
+    // replacement character; a rule of the checkout spelled with that character would
+    // then seem to ignore the file, and cleanup would treat a handwritten note as build
+    // output. The path is asked about as git spells it, in bytes.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-36363636", "github:36");
+    await writeFile(join(workspace.path, ".gitignore"), "dist/note-\uFFFD.md\n");
+    await execFileAsync("git", ["add", ".gitignore"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "rules"],
+      { cwd: workspace.path },
+    );
+    const outside = join(dirname(workspace.path), "user-config");
+    await mkdir(outside);
+    const excludes = join(outside, "ignore");
+    // The user's rule is spelled with the byte itself.
+    await writeFile(
+      excludes,
+      Buffer.concat([Buffer.from("dist/note-"), Buffer.from([0xff]), Buffer.from(".md\n")]),
+    );
+    await mkdir(join(workspace.path, "dist"), { recursive: true });
+    const note = Buffer.concat([
+      Buffer.from(`${join(workspace.path, "dist")}${sep}note-`),
+      Buffer.from([0xff]),
+      Buffer.from(".md"),
+    ]);
+    await writeFile(note, "why\n");
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.excludesFile";
+    process.env.GIT_CONFIG_VALUE_0 = excludes;
+    try {
+      // The name as git spells it, read one byte per character.
+      expect(await filesOutsideTheTree(workspace.path)).toEqual(["dist/note-\xFF.md"]);
+      expect(await leftovers(workspace.path, workspace.baseSha)).toContain("1 file(s)");
+    } finally {
+      delete process.env.GIT_CONFIG_COUNT;
+      delete process.env.GIT_CONFIG_KEY_0;
+      delete process.env.GIT_CONFIG_VALUE_0;
+    }
+  });
+
+  it("tells two directories apart whose names differ in one byte", async () => {
+    // Siblings `project-<byte FF>` and `project-<U+FFFD>`: read as UTF-8 both would
+    // carry the replacement character, and a traversal would visit one of them twice
+    // and miss the repository in the other.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-37373737", "github:37");
+    const examples = join(workspace.path, "examples");
+    await mkdir(examples, { recursive: true });
+    const withByte = Buffer.concat([Buffer.from(`${examples}${sep}project-`), Buffer.from([0xff])]);
+    await mkdir(withByte);
+    await mkdir(join(examples, "project-\uFFFD"));
+    await mkdir(Buffer.concat([withByte, Buffer.from(`${sep}.git`)]));
+    expect(await embeddedRepositories(workspace.path)).toEqual(["examples/project-\xFF"]);
+    expect(await leftovers(workspace.path, workspace.baseSha)).toContain("1 embedded repository");
+  });
+
   it("keeps a worktree whose index listing cannot be read", async () => {
     // A hidden file shows in `git ls-files -v` only; when that listing fails (an index
     // too large for the read, a damaged index), a clean status proves nothing.
