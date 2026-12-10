@@ -19,7 +19,7 @@ const session = vi.hoisted(() => ({
   hidesEdit: false,
   branchBeyond: false,
   detachesAndCommits: false,
-  stagesDraft: "" as string | false,
+  stagesDraft: null as Buffer | null,
   embedsRepo: false,
 }));
 // Publication itself is replaced: the runner's commit is pushed by a stand-in that
@@ -93,27 +93,32 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
       }
       if (session.stagesDraft) {
         // A draft staged, then the file on disk restored to the committed text: the
-        // staged version is the only named copy of the draft. The file may have a
-        // name git displays quoted (a non-ASCII letter, a tab).
+        // staged version is the only named copy of the draft. The name is given as
+        // bytes: it may hold a non-ASCII letter, a tab, a colon, a byte that is not
+        // UTF-8. Staging goes the way an agent does it, `git add -u`: no name is handed
+        // to git as a pathspec.
         const file = session.stagesDraft;
-        const tracked = await git("git", ["cat-file", "-e", `HEAD:${file}`], {
-          cwd: options.cwd,
-        })
-          .then(() => true)
-          .catch(() => false);
-        if (!tracked) {
-          await writeFile(join(options.cwd, file), "the committed text\n");
-          await git("git", [...agent, "add", file], { cwd: options.cwd });
-          await git("git", [...agent, "commit", "-q", "-m", `add ${file}`], {
+        // The path as bytes too: a string would carry the name re-encoded.
+        const path = Buffer.concat([Buffer.from(`${options.cwd}/`), file]);
+        let committed: Buffer;
+        if (existsSync(path)) {
+          committed = await readFile(path);
+        } else {
+          committed = Buffer.from("the committed text\n");
+          await writeFile(path, committed);
+          await git(
+            "git",
+            [...agent, "add", "-A", "--", ".", ":(exclude).claude", ":(exclude).mcp.json"],
+            { cwd: options.cwd },
+          );
+          await git("git", [...agent, "commit", "-q", "-m", "add a file"], {
             cwd: options.cwd,
           });
         }
-        const { stdout: committed } = await git("git", ["show", `HEAD:${file}`], {
-          cwd: options.cwd,
-        });
-        await writeFile(join(options.cwd, file), `a draft, staged in ${file}\n`);
-        await git("git", ["add", "--", file], { cwd: options.cwd });
-        await writeFile(join(options.cwd, file), committed);
+        const draft = Buffer.concat([Buffer.from("a draft, staged in "), file, Buffer.from("\n")]);
+        await writeFile(path, draft);
+        await git("git", ["add", "-u", "--", "."], { cwd: options.cwd });
+        await writeFile(path, committed);
         await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
       }
       if (session.embedsRepo) {
@@ -175,7 +180,7 @@ beforeEach(() => {
   session.hidesEdit = false;
   session.branchBeyond = false;
   session.detachesAndCommits = false;
-  session.stagesDraft = "";
+  session.stagesDraft = null;
   session.embedsRepo = false;
   published.length = 0;
 });
@@ -312,10 +317,22 @@ async function controlPlaneWithToken(): Promise<{ port: number; close: () => voi
   return { port, close: () => controlPlane.close() };
 }
 
-it.each(["a.txt", "résumé.md", "notes\twith-tabs.md"])(
-  "keeps a staged draft in %s that restaging would have overwritten, under a ref",
-  async (file) => {
-    session.stagesDraft = file;
+const draftNames = [
+  { title: "an ASCII name", name: Buffer.from("a.txt") },
+  { title: "a non-ASCII name", name: Buffer.from("résumé.md") },
+  { title: "a name with a tab", name: Buffer.from("notes\twith-tabs.md") },
+  { title: "a name starting with a colon", name: Buffer.from(":notes.md") },
+  {
+    title: "a name with a byte that is not UTF-8",
+    name: Buffer.concat([Buffer.from("notes-"), Buffer.from([0xff]), Buffer.from(".md")]),
+  },
+];
+
+it.each(draftNames)(
+  "keeps a staged draft under $title that restaging would have overwritten, under a ref",
+  async ({ name }) => {
+    const file = name.toString("utf8");
+    session.stagesDraft = name;
     removed.length = 0;
     const repo = await makeRepo();
     process.env.MDT_REPO_ROOT = repo;
@@ -333,13 +350,27 @@ it.each(["a.txt", "résumé.md", "notes\twith-tabs.md"])(
       expect((refs[0]?.payload as { refs: string[] } | undefined)?.refs).toEqual([
         "refs/mdt-recovery/run-87000000/index",
       ]);
-      // The staged draft is readable by name in the repository, after the worktree is gone.
-      const { stdout } = await execFileAsync(
+      // The staged draft is in the repository, under its name, after the worktree is gone
+      // (the tree is read NUL-delimited: the name is compared as bytes).
+      const { stdout: tree } = await execFileAsync(
         "git",
-        ["show", `refs/mdt-recovery/run-87000000/index:${file}`],
-        { cwd: repo },
+        ["ls-tree", "-r", "-z", "refs/mdt-recovery/run-87000000/index"],
+        { cwd: repo, encoding: "buffer" },
       );
-      expect(stdout).toBe(`a draft, staged in ${file}\n`);
+      const entries = tree.toString("utf8").split("\0").filter(Boolean);
+      const entry = entries.find((record) => record.endsWith(`\t${file}`));
+      expect(entry).toBeDefined();
+      const blob = entry?.slice(0, entry.indexOf("\t")).split(" ")[2];
+      const { stdout } = await execFileAsync("git", ["cat-file", "blob", blob ?? ""], {
+        cwd: repo,
+        encoding: "buffer",
+      });
+      expect(
+        Buffer.compare(
+          stdout,
+          Buffer.concat([Buffer.from("a draft, staged in "), name, Buffer.from("\n")]),
+        ),
+      ).toBe(0);
     } finally {
       controlPlane.close();
     }

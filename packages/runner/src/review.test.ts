@@ -933,10 +933,84 @@ describe("candidate commit", () => {
     expect(await leftovers(workspace.path, workspace.baseSha)).toContain(
       "1 embedded repository whose commits the outer repository does not hold (e.g. example-project)",
     );
-    // Dependencies the build reinstalls are not repositories of the agent.
+    // Dependencies the build reinstalls are not repositories of the agent: a
+    // `node_modules` the repository's own `.gitignore` ignores is skipped.
+    await writeFile(join(workspace.path, ".gitignore"), "node_modules/\n");
     await mkdir(join(workspace.path, "node_modules", "left-pad"), { recursive: true });
     await mkdir(join(workspace.path, "node_modules", "left-pad", ".git"));
     expect(await embeddedRepositories(workspace.path)).toEqual(["example-project"]);
+    // By its name alone, `node_modules` proves nothing: with no rule of the checkout
+    // ignoring it, a repository inside it is an embedded repository.
+    await rm(join(workspace.path, ".gitignore"));
+    expect(await embeddedRepositories(workspace.path)).toEqual([
+      "example-project",
+      "node_modules/left-pad",
+    ]);
+  });
+
+  it("finds a repository deep in the tree, and one the index records as a gitlink", async () => {
+    // A traversal that stops early would read as empty; the limits here throw instead.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-34343434", "github:34");
+    const deep = Array.from({ length: 13 }, (_, i) => `dir${i + 1}`).join("/");
+    const inner = join(workspace.path, deep);
+    await mkdir(inner, { recursive: true });
+    await execFileAsync("git", ["init", "-q", "-b", "main"], { cwd: inner });
+    await writeFile(join(inner, "design.md"), "the design\n");
+    await execFileAsync("git", ["add", "design.md"], { cwd: inner });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "design"],
+      { cwd: inner },
+    );
+    expect(await embeddedRepositories(workspace.path)).toEqual([deep]);
+    // The nested repository was added as a gitlink, then its directory was removed by
+    // hand: the index still records it.
+    await execFileAsync("git", ["add", deep], { cwd: workspace.path });
+    await rm(inner, { recursive: true, force: true });
+    expect(await embeddedRepositories(workspace.path)).toEqual([deep]);
+    // Its commits cannot be read from the outer repository: the tree is kept.
+    expect(await leftovers(workspace.path, workspace.baseSha)).toContain("1 embedded repository");
+  });
+
+  it("keeps a note ignored by a file whose name holds a colon", async () => {
+    // `git check-ignore -v` prints `<source>:<line>:<pattern>\t<path>`; a source named
+    // `.gitignore:personal` would be cut at its first colon. The NUL-delimited form
+    // gives the whole source.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-35353535", "github:35");
+    await writeFile(join(workspace.path, ".gitignore"), "# comments only\n");
+    const outside = join(dirname(workspace.path), "user-config");
+    await mkdir(outside);
+    await writeFile(join(outside, "ignore"), "dist/\n");
+    await symlink(join(outside, "ignore"), join(workspace.path, ".gitignore:personal"));
+    await execFileAsync("git", ["add", ".gitignore", ".gitignore:personal"], {
+      cwd: workspace.path,
+    });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "rules"],
+      { cwd: workspace.path },
+    );
+    await mkdir(join(workspace.path, "dist"), { recursive: true });
+    await writeFile(join(workspace.path, "dist", "decision.md"), "why\n");
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.excludesFile";
+    process.env.GIT_CONFIG_VALUE_0 = ".gitignore:personal";
+    try {
+      const { stdout: named } = await execFileAsync(
+        "git",
+        ["check-ignore", "-v", "--", "dist/decision.md"],
+        { cwd: workspace.path },
+      );
+      expect(named).toContain(".gitignore:personal:1:dist/");
+      expect(await filesOutsideTheTree(workspace.path)).toEqual(["dist/decision.md"]);
+      expect(await leftovers(workspace.path, workspace.baseSha)).toContain("1 file(s)");
+    } finally {
+      delete process.env.GIT_CONFIG_COUNT;
+      delete process.env.GIT_CONFIG_KEY_0;
+      delete process.env.GIT_CONFIG_VALUE_0;
+    }
   });
 
   it("keeps a worktree whose index listing cannot be read", async () => {
@@ -953,10 +1027,10 @@ describe("candidate commit", () => {
     await writeFile(index, Buffer.from("not an index"));
     try {
       expect(await leftovers(workspace.path, workspace.baseSha, workspace.branch)).toBe(
-        "it has files git could not list, files git's index listing did not show",
+        "it has files git could not list, files git's index listing did not show, embedded repositories that could not be listed",
       );
       expect(await unpublishedReason(workspace.path, workspace.baseSha, workspace.branch)).toBe(
-        "it has files git could not list, files git's index listing did not show",
+        "it has files git could not list, files git's index listing did not show, embedded repositories that could not be listed",
       );
     } finally {
       await writeFile(index, original);
@@ -1084,7 +1158,19 @@ describe("candidate commit", () => {
       { cwd: workspace.path },
     );
 
-    expect(await overlayFilesInDiff(workspace.path, workspace.baseSha)).toEqual([".mcp.json"]);
+    // A name git would display quoted is compared as it is.
+    await mkdir(join(workspace.path, ".claude", "配置"), { recursive: true });
+    await writeFile(join(workspace.path, ".claude", "配置", "settings.json"), "{}\n");
+    await execFileAsync("git", ["add", "-A"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "-q", "-m", "cfg"],
+      { cwd: workspace.path },
+    );
+    expect(await overlayFilesInDiff(workspace.path, workspace.baseSha)).toEqual([
+      ".claude/配置/settings.json",
+      ".mcp.json",
+    ]);
     expect(await overlayFilesInDiff(workspace.path, "HEAD")).toEqual([]);
   });
 

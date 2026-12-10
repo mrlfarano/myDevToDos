@@ -22,11 +22,13 @@ const realpath = promisify(realpathCallback.native);
  */
 const OVERLAY_PATHS = [".claude/", ".mcp.json", ".codex/", ".agents/"];
 export async function overlayFilesInDiff(worktreePath: string, baseSha: string): Promise<string[]> {
-  const { stdout } = await execFileAsync("git", ["diff", "--name-only", `${baseSha}..HEAD`], {
+  // Names as git holds them, NUL-delimited: a quoted display form would not match a
+  // literal directory name.
+  const { stdout } = await execFileAsync("git", ["diff", "--name-only", "-z", `${baseSha}..HEAD`], {
     cwd: worktreePath,
   });
   return stdout
-    .split("\n")
+    .split("\0")
     .filter((path) =>
       OVERLAY_PATHS.some((overlay) => path === overlay || path.startsWith(overlay)),
     );
@@ -88,34 +90,50 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
   return files;
 }
 
-const EMBEDDED_SCAN_LIMIT = 50_000;
+const EMBEDDED_SCAN_LIMIT = 200_000;
 
 /**
- * Directories under the worktree that hold a repository of their own (a `.git` entry,
- * directory or file), outside the outer repository's own metadata and the dependencies
- * the build reinstalls. Paths are relative to the worktree.
+ * Directories under the worktree that hold a repository of their own: a `.git` entry
+ * (directory or file), or a gitlink the index records (mode 160000: its id names a
+ * commit of a repository whose object store is not this one). The outer repository's
+ * own metadata is not one. A `node_modules` directory is skipped only when a
+ * `.gitignore` of the checkout ignores it (the dependencies the build reinstalls); by
+ * its name alone it proves nothing. A traversal that cannot finish throws: what was
+ * not inspected is not empty.
  */
 export async function embeddedRepositories(worktreePath: string): Promise<string[]> {
   const found: string[] = [];
   let seen = 0;
-  const walk = async (relative: string, depth: number): Promise<void> => {
-    if (depth > 12 || found.length >= 20) return;
+  const walk = async (relative: string): Promise<void> => {
+    if (found.length >= 50) return;
     const dir = relative ? join(worktreePath, relative) : worktreePath;
     const entries = await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       seen += 1;
       if (seen > EMBEDDED_SCAN_LIMIT) throw new Error("too many entries to inspect");
       if (relative === "" && entry.name === ".git") continue;
-      if (entry.name === "node_modules") continue;
       const path = relative ? `${relative}/${entry.name}` : entry.name;
       if (entry.name === ".git") {
         found.push(relative || ".");
         continue;
       }
-      if (entry.isDirectory()) await walk(path, depth + 1);
+      if (!entry.isDirectory()) continue;
+      if (entry.name === "node_modules") {
+        const regenerable = await ignoredByRepositoryRule(worktreePath, `${path}/`);
+        if (regenerable) continue;
+      }
+      await walk(path);
     }
   };
-  await walk("", 0);
+  await walk("");
+  const { stdout } = await execFileAsync("git", ["ls-files", "--stage", "-z"], {
+    cwd: worktreePath,
+  });
+  for (const record of stdout.split("\0")) {
+    if (!record.startsWith("160000 ")) continue;
+    const path = record.slice(record.indexOf("\t") + 1);
+    if (path && !found.includes(path)) found.push(path);
+  }
   return found;
 }
 
@@ -128,11 +146,17 @@ export async function embeddedRepositories(worktreePath: string): Promise<string
  */
 async function ignoredByRepositoryRule(worktreePath: string, path: string): Promise<boolean> {
   try {
-    const { stdout } = await execFileAsync("git", ["check-ignore", "-v", "--", path], {
+    // The verbose protocol, NUL-delimited (git reads the paths from stdin): source,
+    // line, pattern, path, each complete (a source whose name holds a colon is one
+    // field here, not three).
+    const asked = execFileAsync("git", [...NO_HOOKS, "check-ignore", "-v", "-z", "--stdin"], {
       cwd: worktreePath,
     });
-    const source = stdout.split("\t")[0].split(":")[0];
-    if (!source) return false;
+    asked.child.stdin?.end(`${path}\0`);
+    const { stdout } = await asked;
+    const fields = stdout.split("\0");
+    const source = fields[0];
+    if (!source || fields.length < 4 || fields[3] !== path) return false;
     // The physical location decides, whatever the spelling (`..` segments, symlinks,
     // a relative or absolute path): the rule must live inside the checkout. The path is
     // handed to the filesystem as git spelled it, without resolving `..` first, so that
@@ -393,23 +417,35 @@ export async function leftovers(
  */
 async function preserveStagedDraft(
   git: (args: string[]) => Promise<{ stdout: string }>,
+  worktree: string,
   recovery?: { repoRoot: string; runId: string },
 ): Promise<string | null> {
-  // Paths as git holds them, NUL-delimited: a name with a non-ASCII letter or a tab is
-  // read literally, not in the quoted form git displays.
-  const staged = (await git(["diff", "--cached", "--name-only", "-z"])).stdout
-    .split("\0")
-    .filter(Boolean);
-  const distinct: string[] = [];
+  // Two lists of names as git holds them, NUL-delimited and compared byte for byte: the
+  // paths the index stages (HEAD → index) and the paths whose file differs from the
+  // index (index → worktree). A path in both holds a staged version that is the only
+  // named copy of itself. No name is handed back to git as a pathspec, so a name with a
+  // colon, a tab, a non-ASCII letter or a byte that is not UTF-8 is compared exactly.
+  const names = async (args: string[]): Promise<string[]> => {
+    const { stdout } = await execFileAsync("git", [...NO_HOOKS, ...args], {
+      cwd: worktree,
+      encoding: "buffer",
+      maxBuffer: 512 * 1024 * 1024,
+    });
+    return stdout.toString("utf8").split("\0").filter(Boolean);
+  };
+  let staged: string[] = [];
+  let changed: string[] = [];
   let uncertain = false;
-  for (const path of staged) {
-    try {
-      const { stdout } = await git(["diff", "--name-only", "-z", "--", path]);
-      if (stdout.length > 0) distinct.push(path);
-    } catch {
-      uncertain = true;
-    }
+  try {
+    [staged, changed] = await Promise.all([
+      names(["diff", "--cached", "--name-only", "-z"]),
+      names(["diff", "--name-only", "-z"]),
+    ]);
+  } catch {
+    uncertain = true;
   }
+  const changedSet = new Set(changed);
+  const distinct = staged.filter((path) => changedSet.has(path));
   if (distinct.length === 0 && !uncertain) return null;
   if (!recovery) {
     throw new Error(
@@ -481,7 +517,7 @@ export async function commitAgentChanges(
   // A staged version that differs from the file on disk is a draft of its own (the agent
   // staged, then kept editing, or restored the file). Restaging everything would
   // overwrite the only named copy of it, so it is kept under a ref first.
-  const stagedDraftRef = await preserveStagedDraft(git, recovery);
+  const stagedDraftRef = await preserveStagedDraft(git, worktreePath, recovery);
   await git([
     "add",
     "-A",
