@@ -1,0 +1,237 @@
+name: Deploy to Coolify
+
+# Deploys exactly the commit whose CI run succeeded on main. The workflow pins the
+# Coolify application to that commit, asks Coolify to deploy it, waits for the
+# deployment to finish and checks the health endpoint.
+#
+# It runs for a push to this repository's main branch only. A run of another
+# repository's workflow, another branch, a pull request, or a failed CI run deploys
+# nothing. "Run workflow" deploys the commit it was started from, after the same
+# check that CI succeeded for a push to main; started from another branch it
+# deploys nothing.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+# Reading workflow runs (to prove that CI succeeded for the commit) is all the token does.
+permissions:
+  actions: read
+  contents: read
+
+# One deployment at a time; a newer run waits instead of cancelling an older one.
+concurrency:
+  group: coolify-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve the tested commit
+        id: rev
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            sha="${{ github.sha }}"
+          else
+            sha="${{ github.event.workflow_run.head_sha }}"
+          fi
+          # Both paths deploy a commit only when its CI run for a push to main succeeded.
+          passed="$(gh run list --repo "${{ github.repository }}" --workflow CI \
+            --branch main --commit "$sha" --event push --status success --limit 1 \
+            --json databaseId --jq 'length')"
+          if [ "$passed" != "1" ]; then
+            echo "::error title=Deploy stopped::No successful CI run on main for ${sha}."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${sha}"
+
+      - name: Check the deploy configuration
+        id: check
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+        run: |
+          set -euo pipefail
+          configured=()
+          missing=()
+          for name in COOLIFY_URL COOLIFY_APP_UUID COOLIFY_TOKEN TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET; do
+            if [ -n "${!name:-}" ]; then configured+=("$name"); else missing+=("$name"); fi
+          done
+          if [ "${#configured[@]}" -eq 0 ]; then
+            echo "::notice title=Deploy skipped::No Coolify configuration in this repository (variables COOLIFY_URL, COOLIFY_APP_UUID; secrets COOLIFY_TOKEN, TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET)."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error title=Deploy stopped::Incomplete Coolify configuration. Configured: ${configured[*]}. Missing: ${missing[*]}."
+            exit 1
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Join Tailscale
+        if: steps.check.outputs.configured == 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Pin the application to the tested commit and turn auto deploy off
+        if: steps.check.outputs.configured == 'true'
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
+          SHA: ${{ steps.rev.outputs.sha }}
+        run: |
+          set -euo pipefail
+          code="$(curl -sS -o "$RUNNER_TEMP/pin.json" -w '%{http_code}' -X PATCH \
+            "${COOLIFY_URL%/}/api/v1/applications/${COOLIFY_APP_UUID}" \
+            -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
+            -H 'content-type: application/json' -H 'accept: application/json' \
+            -d "{\"git_commit_sha\":\"${SHA}\",\"is_auto_deploy_enabled\":false}")"
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo "::error title=Deploy stopped::Pinning the application to ${SHA} answered HTTP ${code}: $(head -c 600 "$RUNNER_TEMP/pin.json")"
+            exit 1
+          fi
+          # Read it back. The deploy request takes no commit: Coolify deploys whatever
+          # the application is pinned to. And with auto deploy on, Coolify's own git
+          # webhook deploys every later push, including one whose CI failed.
+          code="$(curl -sS -o "$RUNNER_TEMP/app.json" -w '%{http_code}' \
+            "${COOLIFY_URL%/}/api/v1/applications/${COOLIFY_APP_UUID}" \
+            -H "Authorization: Bearer ${COOLIFY_TOKEN}" -H 'accept: application/json')"
+          if [ "$code" != "200" ]; then
+            echo "::error title=Deploy stopped::Reading application ${COOLIFY_APP_UUID} back answered HTTP ${code}: $(head -c 600 "$RUNNER_TEMP/app.json")"
+            exit 1
+          fi
+          pinned="$(jq -r '.git_commit_sha // empty' "$RUNNER_TEMP/app.json")"
+          # Not `// empty`: jq treats the boolean false as empty there.
+          auto="$(jq -r '.settings.is_auto_deploy_enabled
+            | if . == true then "true" elif . == false then "false" else "unknown" end' "$RUNNER_TEMP/app.json")"
+          if [ "$pinned" != "$SHA" ]; then
+            echo "::error title=Deploy stopped::Application ${COOLIFY_APP_UUID} is pinned to '${pinned:-nothing}', not to ${SHA}."
+            exit 1
+          fi
+          if [ "$auto" != "false" ]; then
+            echo "::error title=Deploy stopped::Auto deploy is on for application ${COOLIFY_APP_UUID} (is_auto_deploy_enabled is '${auto:-unknown}'). With it on, Coolify deploys every push on its own; turn it off in the application's settings."
+            exit 1
+          fi
+          echo "Application ${COOLIFY_APP_UUID} pinned to ${SHA}; auto deploy is off"
+
+      - name: Deploy
+        id: deploy
+        if: steps.check.outputs.configured == 'true'
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
+          SHA: ${{ steps.rev.outputs.sha }}
+        run: |
+          set -euo pipefail
+          attempt=0
+          while :; do
+            attempt=$((attempt + 1))
+            code="$(curl -sS -D "$RUNNER_TEMP/deploy.headers" -o "$RUNNER_TEMP/deploy.json" -w '%{http_code}' \
+              -X POST "${COOLIFY_URL%/}/api/v1/deploy?uuid=${COOLIFY_APP_UUID}" \
+              -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
+              -H 'content-type: application/json' -H 'accept: application/json' \
+              -d '{}')"
+            if [ "$code" = "429" ] && [ "$attempt" -lt 6 ]; then
+              wait="$({ grep -i '^retry-after:' "$RUNNER_TEMP/deploy.headers" || true; } | tail -n1 | tr -dc '0-9')"
+              echo "Coolify's deployment queue is full; retrying in ${wait:-60}s (attempt ${attempt})"
+              sleep "${wait:-60}"
+              continue
+            fi
+            break
+          done
+          if [ "$code" != "200" ]; then
+            echo "::error title=Deploy stopped::Coolify answered HTTP ${code}: $(head -c 600 "$RUNNER_TEMP/deploy.json")"
+            exit 1
+          fi
+          # HTTP 200 can still carry a refusal (for example a token that may not deploy
+          # this application): a deployment id for this application is required.
+          uuid="$(jq -r --arg app "$COOLIFY_APP_UUID" \
+            '.deployments[]? | select(.resource_uuid == $app) | .deployment_uuid // empty' \
+            "$RUNNER_TEMP/deploy.json" | head -n1)"
+          if [ -z "$uuid" ]; then
+            echo "::error title=Deploy stopped::Coolify accepted the request but queued no deployment for ${COOLIFY_APP_UUID}: $(jq -c '.deployments // .message' "$RUNNER_TEMP/deploy.json")"
+            exit 1
+          fi
+          echo "uuid=$uuid" >> "$GITHUB_OUTPUT"
+          echo "Coolify queued deployment ${uuid} for ${SHA}"
+
+      - name: Wait for the deployment
+        if: steps.check.outputs.configured == 'true'
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          UUID: ${{ steps.deploy.outputs.uuid }}
+          WAIT: ${{ vars.COOLIFY_WAIT || 'true' }}
+          WAIT_SECONDS: ${{ vars.COOLIFY_WAIT_SECONDS || '900' }}
+        run: |
+          set -euo pipefail
+          if [ "$WAIT" != "true" ]; then
+            echo "Not waiting for deployment ${UUID} (COOLIFY_WAIT is ${WAIT})."
+            exit 0
+          fi
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while :; do
+            code="$(curl -sS -o "$RUNNER_TEMP/status.json" -w '%{http_code}' \
+              "${COOLIFY_URL%/}/api/v1/deployments/${UUID}" \
+              -H "Authorization: Bearer ${COOLIFY_TOKEN}" -H 'accept: application/json')"
+            status="$(jq -r '.status // empty' "$RUNNER_TEMP/status.json" 2>/dev/null || true)"
+            case "$status" in
+              finished)
+                echo "Deployment ${UUID} finished."
+                exit 0
+                ;;
+              failed|cancelled-by-user|cancelled)
+                echo "::error title=Deploy failed::Deployment ${UUID} ended with status ${status}. See the deployment in Coolify."
+                exit 1
+                ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error title=Deploy failed::Deployment ${UUID} did not finish within ${WAIT_SECONDS}s (last status: ${status:-unknown}, HTTP ${code})."
+              exit 1
+            fi
+            sleep 15
+          done
+
+      - name: Health check
+        # Only after a deployment the job waited for: without COOLIFY_WAIT the new
+        # version is not running yet, and an answer would say nothing about it.
+        if: steps.check.outputs.configured == 'true' && vars.COOLIFY_HEALTH_URL != '' && (vars.COOLIFY_WAIT || 'true') == 'true'
+        env:
+          HEALTH_URL: ${{ vars.COOLIFY_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          # The endpoint must answer HTTP 200, and the control plane answers 200 also
+          # with "status": "degraded": only "ok" passes.
+          for _ in $(seq 1 12); do
+            code="$(curl -sS --max-time 10 -o "$RUNNER_TEMP/health.json" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null || true)"
+            if [ "$code" = "200" ] && \
+               [ "$(jq -r '.status // empty' "$RUNNER_TEMP/health.json" 2>/dev/null || true)" = "ok" ]; then
+              echo "Health check passed: $HEALTH_URL"
+              cat "$RUNNER_TEMP/health.json"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error title=Deploy failed::Health check did not answer HTTP 200 with status ok within two minutes: $HEALTH_URL (last HTTP ${code:-none})"
+          exit 1
