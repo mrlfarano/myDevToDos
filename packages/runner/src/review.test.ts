@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, sep } from "node:path";
+import { basename, delimiter, dirname, join, sep } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -1070,6 +1070,103 @@ describe("candidate commit", () => {
     await mkdir(Buffer.concat([withByte, Buffer.from(`${sep}.git`)]));
     expect(await embeddedRepositories(workspace.path)).toEqual(["examples/project-\xFF"]);
     expect(await leftovers(workspace.path, workspace.baseSha)).toContain("1 embedded repository");
+  });
+
+  it("keeps a worktree whose merge never finished, with the agent's draft in its autostash", async () => {
+    // The agent wrote a draft, started a merge that stashed it (`--autostash`), met a
+    // conflict and gave up by restoring every file: the status is clean, and only the
+    // merge's own state remembers the draft. `git merge --abort` gives it back.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-38383838", "github:38");
+    const git = (args: string[]) =>
+      execFileAsync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
+        cwd: workspace.path,
+      });
+    await git(["checkout", "-q", "-b", "other", workspace.baseSha]);
+    await writeFile(join(workspace.path, "a.txt"), "the other line\n");
+    await git(["add", "a.txt"]);
+    await git(["commit", "-q", "-m", "other"]);
+    await git(["checkout", "-q", workspace.branch]);
+    await writeFile(join(workspace.path, "a.txt"), "the line of the branch\n");
+    await git(["add", "a.txt"]);
+    await git(["commit", "-q", "-m", "branch"]);
+    await writeFile(join(workspace.path, "a.txt"), "the agent's draft\n");
+    await git(["merge", "--autostash", "other"]).catch(() => undefined);
+    await git(["checkout", "HEAD", "--", "."]);
+    const { stdout: status } = await git(["status", "--porcelain"]);
+    expect(status).toBe("");
+    expect(await leftovers(workspace.path, workspace.baseSha)).toContain("a merge is in progress");
+    // The control: the draft is in the merge's state, not gone.
+    await git(["merge", "--abort"]);
+    expect(await readFile(join(workspace.path, "a.txt"), "utf8")).toBe("the agent's draft\n");
+  });
+
+  it("lists a file git does not see because it ignores letter case", async () => {
+    // `core.ignoreCase=true` on a disk that tells `REPORT.md` from `report.md`: git
+    // reports nothing about the new file beside the tracked one. The disk is asked too.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-39393939", "github:39");
+    await writeFile(join(workspace.path, "report.md"), "the report\n");
+    await execFileAsync("git", ["add", "report.md"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "report"],
+      { cwd: workspace.path },
+    );
+    await execFileAsync("git", ["config", "core.ignoreCase", "true"], { cwd: workspace.path });
+    await writeFile(join(workspace.path, "REPORT.md"), "the REPORT\n");
+    const { stdout } = await execFileAsync("git", ["status", "--porcelain", "-z"], {
+      cwd: workspace.path,
+    });
+    expect(stdout).toBe("");
+    expect(await filesOutsideTheTree(workspace.path)).toEqual(["REPORT.md"]);
+    expect(await leftovers(workspace.path, workspace.baseSha)).toContain("1 file(s)");
+  });
+
+  it("keeps a note ignored by a file that only reads like one inside the checkout", async () => {
+    // Two directories whose names differ in one byte that is not UTF-8 read the same
+    // as text (the replacement character). The worktree sits in one; the user's ignore
+    // file, spelled with the other byte, sits in a directory of the same name beside
+    // it. Resolved as text, the rule would seem to live inside the worktree.
+    const repo = await makeRepo();
+    const base = await mkdtemp(join(tmpdir(), "mdt-lookalike-"));
+    roots.push(base);
+    const inside = join(base, "wt-\uFFFD");
+    await mkdir(inside);
+    const outside = Buffer.concat([Buffer.from(base), Buffer.from("/wt-"), Buffer.from([0xff])]);
+    await mkdir(outside);
+    const savedTmp = process.env.TMPDIR;
+    process.env.TMPDIR = inside;
+    let workspace: Awaited<ReturnType<typeof createRunWorkspace>>;
+    try {
+      workspace = await createRunWorkspace(repo, "run-40404040", "github:40");
+    } finally {
+      if (savedTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmp;
+    }
+    // The twin mirrors the worktree's own path, component for component.
+    const twin = Buffer.concat([
+      outside,
+      Buffer.from(`/${basename(dirname(workspace.path))}/${basename(workspace.path)}`),
+    ]);
+    await mkdir(twin, { recursive: true });
+    const rule = Buffer.concat([twin, Buffer.from("/.gitignore")]);
+    await writeFile(rule, "dist/\n");
+    await appendFile(
+      join(repo, ".git", "config"),
+      Buffer.concat([Buffer.from("[core]\n\texcludesFile = "), rule, Buffer.from("\n")]),
+    );
+    await mkdir(join(workspace.path, "dist"), { recursive: true });
+    await writeFile(join(workspace.path, "dist", "decision.md"), "why\n");
+    const asked = execFileAsync("git", ["check-ignore", "-v", "-z", "--stdin"], {
+      cwd: workspace.path,
+      encoding: "buffer",
+    });
+    asked.child.stdin?.end(Buffer.from("dist/decision.md\0"));
+    const { stdout } = await asked;
+    expect(stdout.subarray(0, rule.length).equals(rule)).toBe(true);
+    expect(await filesOutsideTheTree(workspace.path)).toEqual(["dist/decision.md"]);
+    expect(await leftovers(workspace.path, workspace.baseSha)).toContain("1 file(s)");
   });
 
   it("keeps a worktree whose index listing cannot be read", async () => {

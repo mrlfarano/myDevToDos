@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { realpath as realpathCallback } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { lstat, readdir, readlink } from "node:fs/promises";
 import { isAbsolute, sep } from "node:path";
 import { promisify } from "node:util";
 
@@ -8,7 +8,6 @@ const execFileAsync = promisify(execFile);
 /** Git runs with hooks disabled: a hook of the user's repository must not run here. */
 const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 /** The operating system's realpath: it follows symlinks before it follows `..`. */
-const realpath = promisify(realpathCallback.native);
 
 /**
  * Whether the worktree holds work on top of the commit it started from, committed by
@@ -75,6 +74,41 @@ function records(bytes: Buffer): Buffer[] {
 const BIG = 512 * 1024 * 1024;
 
 /**
+ * The physical path of a file, resolved as the operating system resolves it (every
+ * symbolic link followed, then `..` of the target's directory), and kept as bytes: the
+ * answer of the C library is a UTF-8 string, in which two paths that differ in a byte
+ * that is not UTF-8 read the same. Here a path is the one-byte-per-character string
+ * this module uses, so two different paths never compare equal.
+ */
+async function physicalPath(path: string): Promise<string> {
+  if (!isAbsolute(path)) throw new Error(`not an absolute path: ${forDisplay(path)}`);
+  const parts = path.split("/").filter((part) => part.length > 0);
+  const resolved: string[] = [];
+  let links = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part === ".") continue;
+    if (part === "..") {
+      resolved.pop();
+      continue;
+    }
+    resolved.push(part);
+    const candidate = `/${resolved.join("/")}`;
+    const entry = await lstat(toBytes(candidate));
+    if (!entry.isSymbolicLink()) continue;
+    links += 1;
+    if (links > 40) throw new Error(`too many symbolic links: ${forDisplay(path)}`);
+    const target = fromBytes(await readlink(toBytes(candidate), { encoding: "buffer" }));
+    resolved.pop();
+    if (isAbsolute(target)) resolved.length = 0;
+    const rest = parts.slice(i + 1);
+    parts.splice(0, parts.length, ...target.split("/").filter((p) => p.length > 0), ...rest);
+    i = -1;
+  }
+  return `/${resolved.join("/")}`;
+}
+
+/**
  * Files of the worktree that are not part of the committed tree: changed, added and
  * untracked files, and ignored files other than what the runner installs and what a
  * build regenerates. Read as NUL-delimited records of bytes, so that a path is a path
@@ -119,7 +153,78 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
     }
     files.push(fromBytes(path));
   }
+  // A tree where git ignores letter case: an untracked `REPORT.md` beside a tracked
+  // `report.md` is nothing to git (on a case-sensitive disk it is another file), so
+  // the filesystem is asked as well.
+  const shown = new Set(files);
+  if ((await gitIgnoresCase(worktreePath)) === true) {
+    for (const path of await filesGitDidNotList(worktreePath)) {
+      if (!shown.has(path)) files.push(path);
+    }
+  }
   return files;
+}
+
+async function gitIgnoresCase(worktreePath: string): Promise<boolean | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      [...NO_HOOKS, "config", "--type=bool", "--get", "core.ignoreCase"],
+      { cwd: worktreePath },
+    );
+    return stdout.trim() === "true";
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Files on the disk of the worktree that git named nowhere (neither as tracked, nor
+ * as new, nor as ignored), each asked about as git spells it when it is asked at all:
+ * a file git does not know and does not ignore is work under another name. A
+ * traversal that cannot finish throws (the caller keeps the tree).
+ */
+async function filesGitDidNotList(worktreePath: string): Promise<string[]> {
+  const { stdout: named } = await execFileAsync(
+    "git",
+    [...NO_HOOKS, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    { cwd: worktreePath, encoding: "buffer", maxBuffer: BIG },
+  );
+  const known = new Set(records(named).map(fromBytes));
+  const root = Buffer.from(worktreePath);
+  const SLASH = Buffer.from("/");
+  const DOT_GIT = Buffer.from(".git");
+  const found: string[] = [];
+  let seen = 0;
+  const walk = async (relative: Buffer | null): Promise<void> => {
+    const dir = relative === null ? root : Buffer.concat([root, SLASH, relative]);
+    const entries = await readdir(dir, { withFileTypes: true, encoding: "buffer" });
+    for (const entry of entries) {
+      const name = entry.name as Buffer;
+      seen += 1;
+      if (seen > EMBEDDED_SCAN_LIMIT) throw new Error("too many entries to inspect");
+      if (relative === null && name.equals(DOT_GIT)) continue;
+      const path = relative === null ? name : Buffer.concat([relative, SLASH, name]);
+      if (entry.isDirectory()) {
+        await walk(path);
+        continue;
+      }
+      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+      const spelled = fromBytes(path);
+      if (known.has(spelled) || found.includes(spelled)) continue;
+      // Ignored by git at all? Then by a rule of the repository, and under a prefix a
+      // build regenerates? Everything else is work.
+      if (
+        REGENERABLE_IGNORED.some((prefix) => spelled.startsWith(prefix)) &&
+        (await ignoredByRepositoryRule(worktreePath, path))
+      ) {
+        continue;
+      }
+      found.push(spelled);
+    }
+  };
+  await walk(null);
+  return found;
 }
 
 const EMBEDDED_SCAN_LIMIT = 200_000;
@@ -208,12 +313,10 @@ async function ignoredByRepositoryRule(worktreePath: string, path: Buffer): Prom
     // that `settings-dir/../.gitignore` follows the symlink before going up.
     const absolute = isAbsolute(fromBytes(source));
     const [realSource, realRoot] = await Promise.all([
-      realpath(
-        absolute ? source : Buffer.concat([Buffer.from(worktreePath), Buffer.from(sep), source]),
-      ),
-      realpath(worktreePath),
+      physicalPath(absolute ? fromBytes(source) : `${worktreePath}${sep}${fromBytes(source)}`),
+      physicalPath(worktreePath),
     ]);
-    return realSource.startsWith(`${realRoot}${sep}`) && /(^|\/)\.gitignore$/.test(realSource);
+    return realSource.startsWith(`${realRoot}/`) && /(^|\/)\.gitignore$/.test(realSource);
   } catch {
     return false;
   }
@@ -422,6 +525,13 @@ export async function leftovers(
       `${embedded.length} embedded repositor${embedded.length === 1 ? "y" : "ies"} whose commits the outer repository does not hold (e.g. ${forDisplay(embedded[0])})`,
     );
   }
+  // A merge, rebase, cherry-pick or revert that never finished can hold the agent's
+  // work in its own state (an autostash, a conflict resolution), whatever the files
+  // show: `git merge --abort` gives it back.
+  const operation = await operationInProgress(worktreePath).catch(
+    () => "a git operation may be in progress",
+  );
+  if (operation !== null) parts.push(operation);
   const beyond = async (range: string): Promise<{ count: number; read: boolean }> => {
     try {
       const { stdout } = await execFileAsync("git", [...NO_HOOKS, "rev-list", "--count", range], {
@@ -463,6 +573,31 @@ export async function leftovers(
  * staged version is left in place by refusing to stage at all (the caller keeps the
  * tree). Returns the ref written, or null.
  */
+const OPERATIONS: [string, string][] = [
+  ["MERGE_HEAD", "a merge is in progress"],
+  ["REBASE_HEAD", "a rebase is in progress"],
+  ["rebase-merge", "a rebase is in progress"],
+  ["rebase-apply", "a rebase is in progress"],
+  ["CHERRY_PICK_HEAD", "a cherry-pick is in progress"],
+  ["REVERT_HEAD", "a revert is in progress"],
+  ["BISECT_LOG", "a bisect is in progress"],
+];
+
+/** The unfinished git operation of the worktree, by its state file, or null. */
+async function operationInProgress(worktreePath: string): Promise<string | null> {
+  for (const [marker, description] of OPERATIONS) {
+    const { stdout } = await execFileAsync(
+      "git",
+      [...NO_HOOKS, "rev-parse", "--git-path", marker],
+      { cwd: worktreePath },
+    );
+    if (existsSync(stdout.trim())) {
+      return `${description} (${marker} present; its state may hold work)`;
+    }
+  }
+  return null;
+}
+
 async function preserveStagedDraft(
   git: (args: string[]) => Promise<{ stdout: string }>,
   worktree: string,
