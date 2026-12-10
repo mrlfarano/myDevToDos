@@ -110,6 +110,31 @@ export async function pushBranchWithToken(params: {
   }
 }
 
+function assertPullRequestHead(params: {
+  reported: string | null;
+  branch: string;
+  sha: string;
+  expectedBranch?: string;
+  repository?: string | null;
+  expectedRepository?: string;
+}): void {
+  if (!params.reported || params.reported !== params.sha) {
+    throw new Error(
+      `the pull request is on ${params.reported ?? "no commit"}, not on the candidate ${params.sha}; the candidate is not reported as published`,
+    );
+  }
+  if (params.expectedBranch && params.branch !== params.expectedBranch) {
+    throw new Error(
+      `the pull request is on branch ${params.branch}, not on ${params.expectedBranch}; the candidate is not reported as published`,
+    );
+  }
+  if (params.repository !== undefined && params.repository !== params.expectedRepository) {
+    throw new Error(
+      `the pull request is on repository ${params.repository ?? "another repository"}, not on ${params.expectedRepository}; the candidate is not reported as published`,
+    );
+  }
+}
+
 export async function pushBranchAndOpenDraftPr(params: {
   repoRoot: string;
   branch: string;
@@ -144,6 +169,10 @@ export async function pushBranchAndOpenDraftPr(params: {
       base,
       token: params.installationToken,
     });
+    // The pull request itself must hold the candidate: the branch may have moved
+    // between the push and this answer (a later push is not this run's doing, but a
+    // pull request on another commit is not reported as this candidate).
+    assertPullRequestHead({ reported: pr.headSha, branch: params.branch, sha });
     return { url: pr.url, number: pr.number, headSha: sha, base };
   }
 
@@ -187,9 +216,34 @@ export async function pushBranchAndOpenDraftPr(params: {
     { cwd: params.repoRoot },
   );
   const url = stdout.trim().split("\n").pop() ?? "";
-  const { stdout: numOut } = await execFileAsync("gh", ["pr", "view", url, "--json", "number"], {
-    cwd: params.repoRoot,
+  const { stdout: numOut } = await execFileAsync(
+    "gh",
+    [
+      "pr",
+      "view",
+      url,
+      "--json",
+      "number,headRefOid,headRefName,headRepository,headRepositoryOwner",
+    ],
+    { cwd: params.repoRoot },
+  );
+  const pr = JSON.parse(numOut) as {
+    number: number;
+    headRefOid?: string;
+    headRefName?: string;
+    headRepository?: { name?: string };
+    headRepositoryOwner?: { login?: string };
+  };
+  assertPullRequestHead({
+    reported: pr.headRefOid ?? null,
+    branch: pr.headRefName ?? "",
+    sha,
+    expectedBranch: params.branch,
+    repository:
+      pr.headRepository?.name && pr.headRepositoryOwner?.login
+        ? `${pr.headRepositoryOwner.login}/${pr.headRepository.name}`
+        : null,
+    expectedRepository: `${params.owner}/${params.repo}`,
   });
-  const number = (JSON.parse(numOut) as { number: number }).number;
-  return { url, number, headSha: sha, base };
+  return { url, number: pr.number, headSha: sha, base };
 }

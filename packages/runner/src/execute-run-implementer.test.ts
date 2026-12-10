@@ -19,6 +19,7 @@ const session = vi.hoisted(() => ({
   hidesEdit: false,
   branchBeyond: false,
   detachesAndCommits: false,
+  stagesDraft: false,
 }));
 // Publication itself is replaced: the runner's commit is pushed by a stand-in that
 // reports the pull request, so no network is involved.
@@ -89,6 +90,17 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
         await git("git", [...agent, "commit", "-q", "-m", "loose"], { cwd: options.cwd });
         await git("git", ["checkout", "-q", branch.trim()], { cwd: options.cwd });
       }
+      if (session.stagesDraft) {
+        // A draft staged, then the file on disk restored to the committed text: the
+        // staged version is the only named copy of the draft.
+        await writeFile(join(options.cwd, "a.txt"), "a draft, staged\n");
+        await git("git", ["add", "a.txt"], { cwd: options.cwd });
+        const { stdout: committed } = await git("git", ["show", "HEAD:a.txt"], {
+          cwd: options.cwd,
+        });
+        await writeFile(join(options.cwd, "a.txt"), committed);
+        await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
+      }
       if (session.throws) throw new Error("claude: command not found");
       return {
         events: [],
@@ -137,6 +149,7 @@ beforeEach(() => {
   session.hidesEdit = false;
   session.branchBeyond = false;
   session.detachesAndCommits = false;
+  session.stagesDraft = false;
   published.length = 0;
 });
 
@@ -271,6 +284,37 @@ async function controlPlaneWithToken(): Promise<{ port: number; close: () => voi
   const { port } = controlPlane.address() as { port: number };
   return { port, close: () => controlPlane.close() };
 }
+
+it("keeps a staged draft that restaging would have overwritten, under a ref", async () => {
+  session.stagesDraft = true;
+  removed.length = 0;
+  const repo = await makeRepo();
+  process.env.MDT_REPO_ROOT = repo;
+  process.env.GITHUB_OWNER = "org";
+  process.env.GITHUB_REPO = "repo";
+  const controlPlane = await controlPlaneWithToken();
+  process.env.MDT_CONTROL_PLANE_URL = `http://127.0.0.1:${controlPlane.port}`;
+  try {
+    const result = await executeRun(assignment("run-87000000"), "runner-token");
+
+    expect(result.status).toBe("succeeded");
+    expect(published).toHaveLength(1);
+    const refs = result.events.filter((event) => event.eventType === "recovery.refs");
+    expect(refs).toHaveLength(1);
+    expect((refs[0]?.payload as { refs: string[] } | undefined)?.refs).toEqual([
+      "refs/mdt-recovery/run-87000000/index",
+    ]);
+    // The staged draft is readable by name in the repository, after the worktree is gone.
+    const { stdout } = await execFileAsync(
+      "git",
+      ["show", "refs/mdt-recovery/run-87000000/index:a.txt"],
+      { cwd: repo },
+    );
+    expect(stdout).toBe("a draft, staged\n");
+  } finally {
+    controlPlane.close();
+  }
+});
 
 it("keeps a tracked file the agent edited behind git's back, after publishing", async () => {
   // The candidate is published; the edit was never shown by git, so it is in no

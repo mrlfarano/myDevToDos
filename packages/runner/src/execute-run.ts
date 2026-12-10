@@ -329,6 +329,7 @@ export async function executeRun(
         workspace.path,
         `Work item #${assignment.hostId}: ${assignment.title}`,
         workspace.baseSha,
+        { repoRoot, runId: assignment.runId },
       );
       events.push({
         eventType: "candidate.committed",
@@ -338,6 +339,15 @@ export async function executeRun(
           changedFiles: commit.changedFiles,
         },
       });
+      if (commit.stagedDraftRef) {
+        events.push({
+          eventType: "recovery.refs",
+          payload: {
+            message: `a staged version that differed from the files on disk is kept under ${commit.stagedDraftRef} in ${repoRoot}`,
+            refs: [commit.stagedDraftRef],
+          },
+        });
+      }
       if (!commit.committed) {
         throw new PublishError(
           "no_candidate_changes",

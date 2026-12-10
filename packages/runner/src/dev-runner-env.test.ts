@@ -85,6 +85,30 @@ describe("the runner child of npm run dev", () => {
     }
   });
 
+  it("gives no runner role the board credential, and the sync token only to gh publication", () => {
+    const base = {
+      PATH: "/bin",
+      MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
+      MDT_BOARD_TOKEN: "board-secret",
+      GITHUB_TOKEN: "sync-secret",
+    };
+    for (const publishMode of [undefined, "app", "gh"]) {
+      const env = runnerChildEnv(
+        publishMode === undefined ? base : { ...base, MDT_PUBLISH_MODE: publishMode },
+      );
+      expect(env.MDT_BOARD_TOKEN).toBeUndefined();
+      // The issue-sync credential of a control plane without an App: gh publication is
+      // the one mode that publishes with this user's gh, which may read GITHUB_TOKEN.
+      expect(env.GITHUB_TOKEN).toBe(publishMode === "gh" ? "sync-secret" : undefined);
+    }
+    const reviewer = runnerChildEnv(
+      { ...base, MDT_REVIEWER_SETUP_TOKEN: "reviewer-secret", MDT_RUNNER_ROLE: "reviewer" },
+      "reviewer",
+    );
+    expect(reviewer.GITHUB_TOKEN).toBeUndefined();
+    expect(reviewer.MDT_BOARD_TOKEN).toBeUndefined();
+  });
+
   it("refuses to start without the implementer's secret, whatever else is set", () => {
     expect(() => runnerChildEnv({ MDT_RUNNER_SETUP_TOKEN: "operator-secret" })).toThrow(
       "never with the operator's",

@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -219,8 +219,9 @@ describe("git authentication", () => {
         encoding: "utf8",
       });
       expect(shown.stdout.trim()).toBe("/configured/origin");
+      // The user's git reads that file as its global configuration.
       const userGit = spawnSync("git", ["ls-remote", "--get-url", "/configured/origin"], {
-        env: { ...process.env, HOME: home },
+        env: { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig") },
         encoding: "utf8",
       });
       expect(userGit.stdout.trim()).toBe("/elsewhere/origin");
@@ -322,7 +323,7 @@ describe("publication", () => {
         "#!/bin/sh",
         'case "$1 $2" in',
         '  "pr create") echo "https://github.com/org/repo/pull/7";;',
-        '  "pr view") echo \'{"number":7}\';;',
+        '  "pr view") printf \'{"number":7,"headRefOid":"%s","headRefName":"mdt/github-12/run-12345678","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"org"}}\' "$GH_PR_HEAD";;',
         "esac",
         "",
       ].join("\n"),
@@ -331,6 +332,8 @@ describe("publication", () => {
     process.env.MDT_PUBLISH_MODE = "gh";
     const savedPath = process.env.PATH;
     process.env.PATH = `${bin}${delimiter}${savedPath}`;
+    // The pull request the stand-in reports sits on the candidate, as the push left it.
+    process.env.GH_PR_HEAD = a.trim();
     try {
       const pr = await pushBranchAndOpenDraftPr({
         repoRoot: repo,
@@ -348,6 +351,59 @@ describe("publication", () => {
         { cwd: repo },
       );
       expect(stdout.split("\t")[0]).toBe(a.trim());
+    } finally {
+      process.env.PATH = savedPath;
+      delete process.env.GH_PR_HEAD;
+    }
+  });
+
+  it("refuses to report a candidate the pull request is not on", async () => {
+    // The branch moved between the push and the pull request's answer: the run must
+    // not report success for a candidate the pull request does not hold.
+    const root = await mkdtemp(join(tmpdir(), "mdt-publish-"));
+    roots.push(root);
+    const repo = join(root, "repo");
+    const remote = join(root, "remote.git");
+    await mkdir(repo);
+    await execFileAsync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+    await execFileAsync("git", ["init", "-q", "--bare", "-b", "main", remote]);
+    await writeFile(join(repo, "a.txt"), "a");
+    await execFileAsync("git", ["add", "a.txt"], { cwd: repo });
+    const who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    await execFileAsync("git", [...who, "commit", "-q", "-m", "base"], { cwd: repo });
+    await execFileAsync("git", ["remote", "add", "origin", remote], { cwd: repo });
+    const { stdout: sha } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo });
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    await writeFile(
+      join(bin, "gh"),
+      [
+        "#!/bin/sh",
+        'case "$1 $2" in',
+        '  "pr create") echo "https://github.com/org/repo/pull/7";;',
+        '  "pr view") echo \'{"number":7,"headRefOid":"0000000000000000000000000000000000000000"}\';;',
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    await chmodSync(join(bin, "gh"), 0o755);
+    process.env.MDT_PUBLISH_MODE = "gh";
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${savedPath}`;
+    try {
+      await expect(
+        pushBranchAndOpenDraftPr({
+          repoRoot: repo,
+          branch: "mdt/github-12/run-12345678",
+          owner: "org",
+          repo: "repo",
+          issueNumber: "12",
+          title: "Add the answer",
+          body: "Criteria",
+        }),
+      ).rejects.toThrow(
+        `the pull request is on 0000000000000000000000000000000000000000, not on the candidate ${sha.trim()}`,
+      );
     } finally {
       process.env.PATH = savedPath;
     }
@@ -929,7 +985,12 @@ describe("candidate commit", () => {
       workspace.baseSha,
     );
 
-    expect(outcome).toEqual({ committed: true, headSha: agentHead, changedFiles: 1 });
+    expect(outcome).toEqual({
+      committed: true,
+      headSha: agentHead,
+      changedFiles: 1,
+      stagedDraftRef: null,
+    });
     // The agent's commit is left as it is: one author, one sign-off line of its own.
     const { stdout: body } = await execFileAsync("git", ["log", "--format=%B", "-1"], {
       cwd: workspace.path,
@@ -942,6 +1003,7 @@ describe("candidate commit", () => {
       committed: false,
       headSha: clean.baseSha,
       changedFiles: 0,
+      stagedDraftRef: null,
     });
   });
 
@@ -1033,7 +1095,16 @@ describe("recovery refs", () => {
     );
     const { stdout: draft } = await execFileAsync(
       "git",
-      ["commit-tree", tree.trim(), "-m", "draft"],
+      [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit-tree",
+        tree.trim(),
+        "-m",
+        "draft",
+      ],
       { cwd: repo },
     );
     const ref = `refs/heads/${workspace.branch}`;
@@ -1076,7 +1147,13 @@ describe("recovery refs", () => {
       expect(await leftovers(workspace.path, workspace.baseSha, workspace.branch)).toBe(
         "it has 1 file(s)",
       );
+      // The same file, spelled with `..` segments from the checkout: the same external
+      // rule, the same answer.
+      const up = Array.from({ length: workspace.path.split(sep).length - 1 }, () => "..").join(sep);
+      process.env.GIT_CONFIG_VALUE_0 = `${workspace.path}${sep}${up}${sep}${excludes.replace(/^[/]/, "")}`;
+      expect(await filesOutsideTheTree(workspace.path)).toEqual(["dist/decision.md"]);
       // The repository's own rule makes the same file regenerable.
+      process.env.GIT_CONFIG_VALUE_0 = excludes;
       await writeFile(join(workspace.path, ".gitignore"), "dist/\n");
       expect(await filesOutsideTheTree(workspace.path)).toEqual([".gitignore"]);
     } finally {

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
 import { isAbsolute, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
@@ -98,9 +99,13 @@ async function ignoredByRepositoryRule(worktreePath: string, path: string): Prom
     });
     const source = stdout.split("\t")[0].split(":")[0];
     if (!source) return false;
-    const root = `${resolve(worktreePath)}${sep}`;
-    const full = isAbsolute(source) ? source : resolve(worktreePath, source);
-    return full.startsWith(root) && /(^|\/)\.gitignore$/.test(full);
+    // The physical location decides, whatever the spelling (`..` segments, symlinks,
+    // a relative or absolute path): the rule must live inside the checkout.
+    const [realSource, realRoot] = await Promise.all([
+      realpath(isAbsolute(source) ? source : resolve(worktreePath, source)),
+      realpath(worktreePath),
+    ]);
+    return realSource.startsWith(`${realRoot}${sep}`) && /(^|\/)\.gitignore$/.test(realSource);
   } catch {
     return false;
   }
@@ -334,6 +339,51 @@ export async function leftovers(
   return parts.length > 0 ? `it has ${parts.join(", ")}` : null;
 }
 
+/**
+ * When the index holds a version of a file that is neither the committed one nor the
+ * one on disk, the index is written as a commit under `refs/mdt-recovery/<run>/index`
+ * (parent: HEAD), before anything restages. Without a recovery context, a distinct
+ * staged version is left in place by refusing to stage at all (the caller keeps the
+ * tree). Returns the ref written, or null.
+ */
+async function preserveStagedDraft(
+  git: (args: string[]) => Promise<{ stdout: string }>,
+  recovery?: { repoRoot: string; runId: string },
+): Promise<string | null> {
+  const staged = (await git(["diff", "--cached", "--name-only"])).stdout
+    .split("\n")
+    .filter(Boolean);
+  const distinct: string[] = [];
+  for (const path of staged) {
+    const { stdout } = await git(["diff", "--name-only", "--", path]);
+    if (stdout.trim().length > 0) distinct.push(path);
+  }
+  if (distinct.length === 0) return null;
+  if (!recovery) {
+    throw new Error(
+      `the index holds staged versions that differ from the files on disk (${distinct.slice(0, 5).join(", ")}); nothing was restaged`,
+    );
+  }
+  const { stdout: tree } = await git(["write-tree"]);
+  const { stdout: head } = await git(["rev-parse", "HEAD"]);
+  const { stdout: commit } = await git([
+    `-c`,
+    `user.name=${AGENT_AUTHOR.name}`,
+    `-c`,
+    `user.email=${AGENT_AUTHOR.email}`,
+    "commit-tree",
+    tree.trim(),
+    "-p",
+    head.trim(),
+    "-m",
+    "staged draft of the agent, before the candidate was assembled",
+  ]);
+  const safe = recovery.runId.replace(/[^A-Za-z0-9._-]+/g, "-");
+  const ref = `${RECOVERY_REF_PREFIX}${safe}/index`;
+  await execFileAsync("git", ["update-ref", ref, commit.trim()], { cwd: recovery.repoRoot });
+  return ref;
+}
+
 /** Whether the worktree holds work on top of the commit it started from. */
 export async function hasUnpublishedChanges(
   worktreePath: string,
@@ -352,6 +402,8 @@ export type CommitOutcome = {
   committed: boolean;
   headSha: string;
   changedFiles: number;
+  /** Ref that keeps a distinct staged version of a file, when there was one. */
+  stagedDraftRef: string | null;
 };
 
 /**
@@ -367,12 +419,17 @@ export async function commitAgentChanges(
   worktreePath: string,
   message: string,
   baseSha: string | null = null,
+  recovery?: { repoRoot: string; runId: string },
 ): Promise<CommitOutcome> {
   const git = (args: string[]) =>
     execFileAsync("git", [...NO_HOOKS, ...args], {
       cwd: worktreePath,
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: 512 * 1024 * 1024,
     });
+  // A staged version that differs from the file on disk is a draft of its own (the agent
+  // staged, then kept editing, or restored the file). Restaging everything would
+  // overwrite the only named copy of it, so it is kept under a ref first.
+  const stagedDraftRef = await preserveStagedDraft(git, recovery);
   await git([
     "add",
     "-A",
@@ -410,6 +467,6 @@ export async function commitAgentChanges(
       : (await git(["diff", "--name-only", `${baseSha}..${headSha}`])).stdout
           .split("\n")
           .filter(Boolean);
-  if (changed.length === 0) return { committed: false, headSha, changedFiles: 0 };
-  return { committed: true, headSha, changedFiles: changed.length };
+  if (changed.length === 0) return { committed: false, headSha, changedFiles: 0, stagedDraftRef };
+  return { committed: true, headSha, changedFiles: changed.length, stagedDraftRef };
 }
