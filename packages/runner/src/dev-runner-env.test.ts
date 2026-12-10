@@ -91,6 +91,9 @@ describe("the runner child of npm run dev", () => {
       MDT_IMPLEMENTER_SETUP_TOKEN: "implementer-secret",
       MDT_BOARD_TOKEN: "board-secret",
       GITHUB_TOKEN: "sync-secret",
+      GH_TOKEN: "gh-secret",
+      GITHUB_ENTERPRISE_TOKEN: "enterprise-secret",
+      GH_ENTERPRISE_TOKEN: "gh-enterprise-secret",
     };
     for (const publishMode of [undefined, "app", "gh"]) {
       const env = runnerChildEnv(
@@ -100,12 +103,22 @@ describe("the runner child of npm run dev", () => {
       // The issue-sync credential of a control plane without an App: gh publication is
       // the one mode that publishes with this user's gh, which may read GITHUB_TOKEN.
       expect(env.GITHUB_TOKEN).toBe(publishMode === "gh" ? "sync-secret" : undefined);
+      expect(env.GH_TOKEN).toBe(publishMode === "gh" ? "gh-secret" : undefined);
+      expect(env.GITHUB_ENTERPRISE_TOKEN).toBe(
+        publishMode === "gh" ? "enterprise-secret" : undefined,
+      );
+      expect(env.GH_ENTERPRISE_TOKEN).toBe(
+        publishMode === "gh" ? "gh-enterprise-secret" : undefined,
+      );
     }
     const reviewer = runnerChildEnv(
       { ...base, MDT_REVIEWER_SETUP_TOKEN: "reviewer-secret", MDT_RUNNER_ROLE: "reviewer" },
       "reviewer",
     );
     expect(reviewer.GITHUB_TOKEN).toBeUndefined();
+    expect(reviewer.GH_TOKEN).toBeUndefined();
+    expect(reviewer.GITHUB_ENTERPRISE_TOKEN).toBeUndefined();
+    expect(reviewer.GH_ENTERPRISE_TOKEN).toBeUndefined();
     expect(reviewer.MDT_BOARD_TOKEN).toBeUndefined();
   });
 

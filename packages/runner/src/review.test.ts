@@ -7,6 +7,7 @@ import {
   readFile,
   rm,
   stat,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -17,6 +18,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   commitAgentChanges,
   commitsOutsideTheTree,
+  embeddedRepositories,
   filesOutsideTheTree,
   hasUnpublishedChanges,
   leftovers,
@@ -28,6 +30,7 @@ import {
 import { buildAgentEnv } from "./execute-run.js";
 import {
   anonymousGitEnv,
+  assertPullRequestHead,
   gitAuthEnv,
   prBaseBranch,
   pushBranchAndOpenDraftPr,
@@ -355,6 +358,53 @@ describe("publication", () => {
       process.env.PATH = savedPath;
       delete process.env.GH_PR_HEAD;
     }
+  });
+
+  it("refuses a pull request answer that names no branch or no repository", () => {
+    // What the GitHub App answers is checked as strictly as what gh answers: the head
+    // commit alone says nothing about the branch or the repository the PR sits on.
+    const sha = "a".repeat(40);
+    const branch = "mdt/github-12/run-12345678";
+    expect(() =>
+      assertPullRequestHead({
+        reported: sha,
+        branch: "",
+        sha,
+        expectedBranch: branch,
+        repository: "org/repo",
+        expectedRepository: "org/repo",
+      }),
+    ).toThrow(`on branch no branch named, not on ${branch}`);
+    expect(() =>
+      assertPullRequestHead({
+        reported: sha,
+        branch,
+        sha,
+        expectedBranch: branch,
+        repository: null,
+        expectedRepository: "org/repo",
+      }),
+    ).toThrow("on repository no repository named, not on org/repo");
+    expect(() =>
+      assertPullRequestHead({
+        reported: sha,
+        branch,
+        sha,
+        expectedBranch: branch,
+        repository: "other/repo",
+        expectedRepository: "org/repo",
+      }),
+    ).toThrow("on repository other/repo, not on org/repo");
+    expect(() =>
+      assertPullRequestHead({
+        reported: sha,
+        branch,
+        sha,
+        expectedBranch: branch,
+        repository: "org/repo",
+        expectedRepository: "org/repo",
+      }),
+    ).not.toThrow();
   });
 
   it("refuses to report a candidate the pull request is not on", async () => {
@@ -812,6 +862,81 @@ describe("candidate commit", () => {
       ),
     ).toBe("it has 2 file(s)");
     expect(await hasUnpublishedChanges(workspace.path, base, workspace.branch)).toBe(true);
+  });
+
+  it("counts a rule outside the checkout as foreign when its path goes through a symlink", async () => {
+    // `settings-dir` is a tracked symlink to a directory of the user; the ignore file
+    // lives there, and git spells it `settings-dir/../.gitignore`. Resolving `..` on
+    // paper first would place the rule inside the checkout; the filesystem knows.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-31313131", "github:31");
+    // The path the rule is read from, physically: the symlink's target, then `..`.
+    const outside = join(dirname(workspace.path), "user-config");
+    await mkdir(outside);
+    await writeFile(join(dirname(workspace.path), ".gitignore"), "dist/\n");
+    await symlink(outside, join(workspace.path, "settings-dir"));
+    await execFileAsync("git", ["add", "settings-dir"], { cwd: workspace.path });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "link"],
+      { cwd: workspace.path },
+    );
+    await mkdir(join(workspace.path, "dist"), { recursive: true });
+    await writeFile(join(workspace.path, "dist", "decision.md"), "why\n");
+    const saved = {
+      count: process.env.GIT_CONFIG_COUNT,
+      key: process.env.GIT_CONFIG_KEY_0,
+      value: process.env.GIT_CONFIG_VALUE_0,
+    };
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.excludesFile";
+    process.env.GIT_CONFIG_VALUE_0 = "settings-dir/../.gitignore";
+    try {
+      // The rule applies and names that source, so git read the file through the
+      // symlink; the file lives outside the checkout.
+      const { stdout: named } = await execFileAsync(
+        "git",
+        ["check-ignore", "-v", "--", "dist/decision.md"],
+        { cwd: workspace.path },
+      );
+      expect(named).toContain("settings-dir/../.gitignore");
+      expect(await filesOutsideTheTree(workspace.path)).toEqual(["dist/decision.md"]);
+      expect(await leftovers(workspace.path, workspace.baseSha)).toBe("it has 1 file(s)");
+    } finally {
+      for (const [name, value] of [
+        ["GIT_CONFIG_COUNT", saved.count],
+        ["GIT_CONFIG_KEY_0", saved.key],
+        ["GIT_CONFIG_VALUE_0", saved.value],
+      ] as const) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  it("keeps the worktree while it holds a repository of its own", async () => {
+    // An embedded repository stores its commits in its own object store; the outer
+    // tree records only its head's id, so the commits go with the worktree.
+    const repo = await makeRepo();
+    const workspace = await createRunWorkspace(repo, "run-32323232", "github:32");
+    const inner = join(workspace.path, "example-project");
+    await mkdir(inner);
+    await execFileAsync("git", ["init", "-q", "-b", "main"], { cwd: inner });
+    await writeFile(join(inner, "design.md"), "the design\n");
+    await execFileAsync("git", ["add", "design.md"], { cwd: inner });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "design"],
+      { cwd: inner },
+    );
+    expect(await embeddedRepositories(workspace.path)).toEqual(["example-project"]);
+    expect(await leftovers(workspace.path, workspace.baseSha)).toContain(
+      "1 embedded repository whose commits the outer repository does not hold (e.g. example-project)",
+    );
+    // Dependencies the build reinstalls are not repositories of the agent.
+    await mkdir(join(workspace.path, "node_modules", "left-pad"), { recursive: true });
+    await mkdir(join(workspace.path, "node_modules", "left-pad", ".git"));
+    expect(await embeddedRepositories(workspace.path)).toEqual(["example-project"]);
   });
 
   it("keeps a worktree whose index listing cannot be read", async () => {

@@ -1,11 +1,14 @@
 import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, resolve, sep } from "node:path";
+import { realpath as realpathCallback } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { isAbsolute, join, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 /** Git runs with hooks disabled: a hook of the user's repository must not run here. */
 const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
+/** The operating system's realpath: it follows symlinks before it follows `..`. */
+const realpath = promisify(realpathCallback.native);
 
 /**
  * Whether the worktree holds work on top of the commit it started from, committed by
@@ -85,6 +88,37 @@ export async function filesOutsideTheTree(worktreePath: string): Promise<string[
   return files;
 }
 
+const EMBEDDED_SCAN_LIMIT = 50_000;
+
+/**
+ * Directories under the worktree that hold a repository of their own (a `.git` entry,
+ * directory or file), outside the outer repository's own metadata and the dependencies
+ * the build reinstalls. Paths are relative to the worktree.
+ */
+export async function embeddedRepositories(worktreePath: string): Promise<string[]> {
+  const found: string[] = [];
+  let seen = 0;
+  const walk = async (relative: string, depth: number): Promise<void> => {
+    if (depth > 12 || found.length >= 20) return;
+    const dir = relative ? join(worktreePath, relative) : worktreePath;
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      seen += 1;
+      if (seen > EMBEDDED_SCAN_LIMIT) throw new Error("too many entries to inspect");
+      if (relative === "" && entry.name === ".git") continue;
+      if (entry.name === "node_modules") continue;
+      const path = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.name === ".git") {
+        found.push(relative || ".");
+        continue;
+      }
+      if (entry.isDirectory()) await walk(path, depth + 1);
+    }
+  };
+  await walk("", 0);
+  return found;
+}
+
 /**
  * Whether a `.gitignore` inside the worktree is what ignores a path: the source
  * `git check-ignore -v` names must resolve to a `.gitignore` of the checkout, never a
@@ -100,9 +134,11 @@ async function ignoredByRepositoryRule(worktreePath: string, path: string): Prom
     const source = stdout.split("\t")[0].split(":")[0];
     if (!source) return false;
     // The physical location decides, whatever the spelling (`..` segments, symlinks,
-    // a relative or absolute path): the rule must live inside the checkout.
+    // a relative or absolute path): the rule must live inside the checkout. The path is
+    // handed to the filesystem as git spelled it, without resolving `..` first, so that
+    // `settings-dir/../.gitignore` follows the symlink before going up.
     const [realSource, realRoot] = await Promise.all([
-      realpath(isAbsolute(source) ? source : resolve(worktreePath, source)),
+      realpath(isAbsolute(source) ? source : `${worktreePath}${sep}${source}`),
       realpath(worktreePath),
     ]);
     return realSource.startsWith(`${realRoot}${sep}`) && /(^|\/)\.gitignore$/.test(realSource);
@@ -305,6 +341,15 @@ export async function leftovers(
   const hidden = await hiddenEntries(worktreePath).catch(() => null);
   if (hidden === null) parts.push("files git's index listing did not show");
   else if (hidden > 0) parts.push(`${hidden} file(s) git was told not to look at`);
+  // An embedded repository keeps its commits in its own object store; the outer tree
+  // records only its head's id, so the commits go with the worktree.
+  const embedded = await embeddedRepositories(worktreePath).catch(() => null);
+  if (embedded === null) parts.push("embedded repositories that could not be listed");
+  else if (embedded.length > 0) {
+    parts.push(
+      `${embedded.length} embedded repositor${embedded.length === 1 ? "y" : "ies"} whose commits the outer repository does not hold (e.g. ${embedded[0]})`,
+    );
+  }
   const beyond = async (range: string): Promise<{ count: number; read: boolean }> => {
     try {
       const { stdout } = await execFileAsync("git", [...NO_HOOKS, "rev-list", "--count", range], {
@@ -350,18 +395,25 @@ async function preserveStagedDraft(
   git: (args: string[]) => Promise<{ stdout: string }>,
   recovery?: { repoRoot: string; runId: string },
 ): Promise<string | null> {
-  const staged = (await git(["diff", "--cached", "--name-only"])).stdout
-    .split("\n")
+  // Paths as git holds them, NUL-delimited: a name with a non-ASCII letter or a tab is
+  // read literally, not in the quoted form git displays.
+  const staged = (await git(["diff", "--cached", "--name-only", "-z"])).stdout
+    .split("\0")
     .filter(Boolean);
   const distinct: string[] = [];
+  let uncertain = false;
   for (const path of staged) {
-    const { stdout } = await git(["diff", "--name-only", "--", path]);
-    if (stdout.trim().length > 0) distinct.push(path);
+    try {
+      const { stdout } = await git(["diff", "--name-only", "-z", "--", path]);
+      if (stdout.length > 0) distinct.push(path);
+    } catch {
+      uncertain = true;
+    }
   }
-  if (distinct.length === 0) return null;
+  if (distinct.length === 0 && !uncertain) return null;
   if (!recovery) {
     throw new Error(
-      `the index holds staged versions that differ from the files on disk (${distinct.slice(0, 5).join(", ")}); nothing was restaged`,
+      `the index holds staged versions that differ from the files on disk (${distinct.slice(0, 5).join(", ")}${uncertain ? "; some could not be compared" : ""}); nothing was restaged`,
     );
   }
   const { stdout: tree } = await git(["write-tree"]);

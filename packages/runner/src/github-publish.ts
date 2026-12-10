@@ -110,7 +110,7 @@ export async function pushBranchWithToken(params: {
   }
 }
 
-function assertPullRequestHead(params: {
+export function assertPullRequestHead(params: {
   reported: string | null;
   branch: string;
   sha: string;
@@ -125,12 +125,12 @@ function assertPullRequestHead(params: {
   }
   if (params.expectedBranch && params.branch !== params.expectedBranch) {
     throw new Error(
-      `the pull request is on branch ${params.branch}, not on ${params.expectedBranch}; the candidate is not reported as published`,
+      `the pull request is on branch ${params.branch || "no branch named"}, not on ${params.expectedBranch}; the candidate is not reported as published`,
     );
   }
-  if (params.repository !== undefined && params.repository !== params.expectedRepository) {
+  if (params.expectedRepository !== undefined && params.repository !== params.expectedRepository) {
     throw new Error(
-      `the pull request is on repository ${params.repository ?? "another repository"}, not on ${params.expectedRepository}; the candidate is not reported as published`,
+      `the pull request is on repository ${params.repository ?? "no repository named"}, not on ${params.expectedRepository}; the candidate is not reported as published`,
     );
   }
 }
@@ -169,10 +169,18 @@ export async function pushBranchAndOpenDraftPr(params: {
       base,
       token: params.installationToken,
     });
-    // The pull request itself must hold the candidate: the branch may have moved
-    // between the push and this answer (a later push is not this run's doing, but a
-    // pull request on another commit is not reported as this candidate).
-    assertPullRequestHead({ reported: pr.headSha, branch: params.branch, sha });
+    // The pull request itself must hold the candidate: its head commit, its branch and
+    // its repository, all named by the answer (the branch may have moved between the
+    // push and this answer; a later push is not this run's doing, but a pull request
+    // on another commit, branch or repository is not reported as this candidate).
+    assertPullRequestHead({
+      reported: pr.headSha,
+      branch: pr.headRef ?? "",
+      sha,
+      expectedBranch: params.branch,
+      repository: pr.headRepository,
+      expectedRepository: `${params.owner}/${params.repo}`,
+    });
     return { url: pr.url, number: pr.number, headSha: sha, base };
   }
 

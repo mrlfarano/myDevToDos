@@ -19,7 +19,8 @@ const session = vi.hoisted(() => ({
   hidesEdit: false,
   branchBeyond: false,
   detachesAndCommits: false,
-  stagesDraft: false,
+  stagesDraft: "" as string | false,
+  embedsRepo: false,
 }));
 // Publication itself is replaced: the runner's commit is pushed by a stand-in that
 // reports the pull request, so no network is involved.
@@ -92,13 +93,38 @@ vi.mock("@mydevtodos/adapters-claude", async (importOriginal) => {
       }
       if (session.stagesDraft) {
         // A draft staged, then the file on disk restored to the committed text: the
-        // staged version is the only named copy of the draft.
-        await writeFile(join(options.cwd, "a.txt"), "a draft, staged\n");
-        await git("git", ["add", "a.txt"], { cwd: options.cwd });
-        const { stdout: committed } = await git("git", ["show", "HEAD:a.txt"], {
+        // staged version is the only named copy of the draft. The file may have a
+        // name git displays quoted (a non-ASCII letter, a tab).
+        const file = session.stagesDraft;
+        const tracked = await git("git", ["cat-file", "-e", `HEAD:${file}`], {
+          cwd: options.cwd,
+        })
+          .then(() => true)
+          .catch(() => false);
+        if (!tracked) {
+          await writeFile(join(options.cwd, file), "the committed text\n");
+          await git("git", [...agent, "add", file], { cwd: options.cwd });
+          await git("git", [...agent, "commit", "-q", "-m", `add ${file}`], {
+            cwd: options.cwd,
+          });
+        }
+        const { stdout: committed } = await git("git", ["show", `HEAD:${file}`], {
           cwd: options.cwd,
         });
-        await writeFile(join(options.cwd, "a.txt"), committed);
+        await writeFile(join(options.cwd, file), `a draft, staged in ${file}\n`);
+        await git("git", ["add", "--", file], { cwd: options.cwd });
+        await writeFile(join(options.cwd, file), committed);
+        await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
+      }
+      if (session.embedsRepo) {
+        // The agent started a project of its own inside the worktree: its commits
+        // live in its object store, not in the outer repository's.
+        const inner = join(options.cwd, "example-project");
+        await mkdir(inner);
+        await git("git", ["init", "-q", "-b", "main"], { cwd: inner });
+        await writeFile(join(inner, "design.md"), "the design\n");
+        await git("git", ["add", "design.md"], { cwd: inner });
+        await git("git", [...agent, "commit", "-q", "-m", "design"], { cwd: inner });
         await writeFile(join(options.cwd, "answer.ts"), "export const answer = 42;\n");
       }
       if (session.throws) throw new Error("claude: command not found");
@@ -149,7 +175,8 @@ beforeEach(() => {
   session.hidesEdit = false;
   session.branchBeyond = false;
   session.detachesAndCommits = false;
-  session.stagesDraft = false;
+  session.stagesDraft = "";
+  session.embedsRepo = false;
   published.length = 0;
 });
 
@@ -285,8 +312,42 @@ async function controlPlaneWithToken(): Promise<{ port: number; close: () => voi
   return { port, close: () => controlPlane.close() };
 }
 
-it("keeps a staged draft that restaging would have overwritten, under a ref", async () => {
-  session.stagesDraft = true;
+it.each(["a.txt", "résumé.md", "notes\twith-tabs.md"])(
+  "keeps a staged draft in %s that restaging would have overwritten, under a ref",
+  async (file) => {
+    session.stagesDraft = file;
+    removed.length = 0;
+    const repo = await makeRepo();
+    process.env.MDT_REPO_ROOT = repo;
+    process.env.GITHUB_OWNER = "org";
+    process.env.GITHUB_REPO = "repo";
+    const controlPlane = await controlPlaneWithToken();
+    process.env.MDT_CONTROL_PLANE_URL = `http://127.0.0.1:${controlPlane.port}`;
+    try {
+      const result = await executeRun(assignment("run-87000000"), "runner-token");
+
+      expect(result.status).toBe("succeeded");
+      expect(published).toHaveLength(1);
+      const refs = result.events.filter((event) => event.eventType === "recovery.refs");
+      expect(refs).toHaveLength(1);
+      expect((refs[0]?.payload as { refs: string[] } | undefined)?.refs).toEqual([
+        "refs/mdt-recovery/run-87000000/index",
+      ]);
+      // The staged draft is readable by name in the repository, after the worktree is gone.
+      const { stdout } = await execFileAsync(
+        "git",
+        ["show", `refs/mdt-recovery/run-87000000/index:${file}`],
+        { cwd: repo },
+      );
+      expect(stdout).toBe(`a draft, staged in ${file}\n`);
+    } finally {
+      controlPlane.close();
+    }
+  },
+);
+
+it("keeps the worktree, after publishing, while it holds a repository of its own", async () => {
+  session.embedsRepo = true;
   removed.length = 0;
   const repo = await makeRepo();
   process.env.MDT_REPO_ROOT = repo;
@@ -295,22 +356,17 @@ it("keeps a staged draft that restaging would have overwritten, under a ref", as
   const controlPlane = await controlPlaneWithToken();
   process.env.MDT_CONTROL_PLANE_URL = `http://127.0.0.1:${controlPlane.port}`;
   try {
-    const result = await executeRun(assignment("run-87000000"), "runner-token");
+    const result = await executeRun(assignment("run-88000000"), "runner-token");
 
     expect(result.status).toBe("succeeded");
     expect(published).toHaveLength(1);
-    const refs = result.events.filter((event) => event.eventType === "recovery.refs");
-    expect(refs).toHaveLength(1);
-    expect((refs[0]?.payload as { refs: string[] } | undefined)?.refs).toEqual([
-      "refs/mdt-recovery/run-87000000/index",
-    ]);
-    // The staged draft is readable by name in the repository, after the worktree is gone.
-    const { stdout } = await execFileAsync(
-      "git",
-      ["show", "refs/mdt-recovery/run-87000000/index:a.txt"],
-      { cwd: repo },
+    expect(result.workspacePath).not.toBeNull();
+    expect(existsSync(join(result.workspacePath ?? "", "example-project", "design.md"))).toBe(true);
+    expect(removed).toEqual([]);
+    const left = result.events.find((event) => event.eventType === "candidate.files_left");
+    expect((left?.payload as { message: string } | undefined)?.message).toContain(
+      "1 embedded repository",
     );
-    expect(stdout).toBe("a draft, staged\n");
   } finally {
     controlPlane.close();
   }

@@ -377,7 +377,13 @@ export async function createDraftPullRequest(params: {
   head: string;
   base: string;
   token: string;
-}): Promise<{ url: string; number: number; headSha: string | null }> {
+}): Promise<{
+  url: string;
+  number: number;
+  headSha: string | null;
+  headRef: string | null;
+  headRepository: string | null;
+}> {
   const response = await fetch(`${API_ROOT}/repos/${params.owner}/${params.repo}/pulls`, {
     method: "POST",
     headers: apiHeaders(params.token, true),
@@ -393,9 +399,15 @@ export async function createDraftPullRequest(params: {
   const body = await readJson<{
     html_url: string;
     number: number;
-    head?: { sha?: string; ref?: string };
+    head?: { sha?: string; ref?: string; repo?: { full_name?: string } };
   }>(response, "draft PR");
-  return { url: body.html_url, number: body.number, headSha: body.head?.sha ?? null };
+  return {
+    url: body.html_url,
+    number: body.number,
+    headSha: body.head?.sha ?? null,
+    headRef: body.head?.ref ?? null,
+    headRepository: body.head?.repo?.full_name ?? null,
+  };
 }
 /** The stored id of the gate check run of one commit, so refreshes update it in place. */
 export function getGateCheckRunId(

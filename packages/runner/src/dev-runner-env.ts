@@ -2,10 +2,12 @@
  * The environment of the runner started by `npm run dev` (`scripts/dev-runner.mjs`):
  * everything the shell holds except the operator secret, the enrollment secret of the
  * other role, the GitHub App signing key, the board credential and, outside `gh`
- * publication mode, the control plane's `GITHUB_TOKEN`. A runner registers with its own role's secret (`MDT_RUNNER_ROLE`
- * decides which, implementer by default) and refuses to start without it: falling back
- * to the operator's is for checkouts that predate the split, not for this launcher,
- * which starts the runner process where an agent with shell access could read it.
+ * publication mode, every credential the GitHub CLI and git read from the environment
+ * (`GH_TOKEN`, `GITHUB_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_ENTERPRISE_TOKEN`). A
+ * runner registers with its own role's secret (`MDT_RUNNER_ROLE` decides which,
+ * implementer by default) and refuses to start without it: falling back to the
+ * operator's is for checkouts that predate the split, not for this launcher, which
+ * starts the runner process where an agent with shell access could read it.
  */
 export type RunnerRole = "implementer" | "reviewer";
 
@@ -19,18 +21,31 @@ export function runnerChildEnv(
     MDT_IMPLEMENTER_SETUP_TOKEN: implementer,
     // Credentials of the control plane that no runner role needs: the GitHub App key
     // (it signs on the control plane; runners get scoped tokens per run) and the
-    // board credential. `GITHUB_TOKEN` (the issue-sync credential of a control plane
-    // without an App) goes too, unless the operator chose `MDT_PUBLISH_MODE=gh`, where
-    // gh and git of this user publish and may need it.
+    // board credential.
     GITHUB_APP_PRIVATE_KEY: appKey,
     MDT_BOARD_TOKEN: board,
+    // Credentials the GitHub CLI reads from the environment (`GH_TOKEN` first, then
+    // `GITHUB_TOKEN`, and the enterprise forms): a runner publishes with per-run
+    // installation tokens unless `gh` publication was chosen.
     GITHUB_TOKEN: syncToken,
+    GH_TOKEN: ghToken,
+    GITHUB_ENTERPRISE_TOKEN: enterpriseToken,
+    GH_ENTERPRISE_TOKEN: ghEnterpriseToken,
     ...rest
   } = env;
   void operator;
   void appKey;
   void board;
-  if (env.MDT_PUBLISH_MODE === "gh" && syncToken) rest.GITHUB_TOKEN = syncToken;
+  void ghToken;
+  void enterpriseToken;
+  void ghEnterpriseToken;
+  if (env.MDT_PUBLISH_MODE === "gh") {
+    // gh publication is the one mode that publishes with this user's gh.
+    if (syncToken) rest.GITHUB_TOKEN = syncToken;
+    if (ghToken) rest.GH_TOKEN = ghToken;
+    if (enterpriseToken) rest.GITHUB_ENTERPRISE_TOKEN = enterpriseToken;
+    if (ghEnterpriseToken) rest.GH_ENTERPRISE_TOKEN = ghEnterpriseToken;
+  }
   if (role === "reviewer") {
     if (!reviewer) {
       throw new Error(
